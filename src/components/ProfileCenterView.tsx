@@ -40,7 +40,7 @@ import {
   Sparkles,
   LogOut,
 } from 'lucide-react';
-import { signOutFirebase } from '../lib/firebase';
+import { processAndUploadAvatarImage, signOutFirebase } from '../lib/firebase';
 import {
   CAMPUS_CATEGORIES,
   CAMPUS_LOCATION_AREAS,
@@ -73,6 +73,7 @@ import {
   isUserParticipantInMessage,
   resolveConversationCounterparty,
   resolveUserProfile,
+  resolveValidAvatarUrl,
 } from './PublicUserProfileModal';
 
 interface ProfileCenterViewProps {
@@ -135,7 +136,7 @@ const DEFAULT_WALLET_TRANSACTIONS: WalletTransaction[] = [
     type: 'income',
     amount: 50,
     itemId: 'demo_lost_01',
-    counterpartyName: '陈思琪',
+    counterpartyName: '杨晨富',
     createdAt: '2026-11-08T19:30:00.000Z',
   },
   {
@@ -144,7 +145,7 @@ const DEFAULT_WALLET_TRANSACTIONS: WalletTransaction[] = [
     type: 'income',
     amount: 15,
     itemId: 'demo_lost_05',
-    counterpartyName: '林晓雯',
+    counterpartyName: '刘芮承',
     createdAt: '2026-11-07T20:15:00.000Z',
   },
   {
@@ -162,7 +163,7 @@ const DEFAULT_WALLET_TRANSACTIONS: WalletTransaction[] = [
     type: 'income',
     amount: 30,
     itemId: 'demo_lost_02',
-    counterpartyName: '王浩然',
+    counterpartyName: '刘芮承',
     createdAt: '2026-11-05T11:40:00.000Z',
   },
 ];
@@ -170,7 +171,7 @@ const DEFAULT_WALLET_TRANSACTIONS: WalletTransaction[] = [
 const DEFAULT_USER_REVIEWS: UserReviewRecord[] = [
   {
     id: 'rev_default_1',
-    reviewerName: '陈思琪',
+    reviewerName: '杨晨富',
     roleTag: '失主评价',
     rating: '好评',
     content: '同学人超级好！在图书馆捡到我的电脑后第一时间发帖联系，当面交接非常顺利，感谢！',
@@ -179,7 +180,7 @@ const DEFAULT_USER_REVIEWS: UserReviewRecord[] = [
   },
   {
     id: 'rev_default_2',
-    reviewerName: '林晓雯',
+    reviewerName: '刘芮承',
     roleTag: '失主评价',
     rating: '好评',
     content: '帆布袋里的微积分课本和笔记都在，帮了大忙，拾金不昧好同学！',
@@ -188,7 +189,7 @@ const DEFAULT_USER_REVIEWS: UserReviewRecord[] = [
   },
   {
     id: 'rev_default_3',
-    reviewerName: '王浩然',
+    reviewerName: '何光远',
     roleTag: '拾主评价',
     rating: '好评',
     content: '失主沟通很有礼貌，核对特征后很快就来操场完成了当面认领，赏金也即时到账。',
@@ -242,12 +243,12 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
   const [activeEditField, setActiveEditField] = useState<EditFieldKey>(null);
   const [editName, setEditName] = useState(currentUser.displayName);
   const [editEmail, setEditEmail] = useState(currentUser.email);
-  const [editPhone, setEditPhone] = useState(currentUser.phone || '13910230982');
+  const [editPhone, setEditPhone] = useState(currentUser.phone || '15033582366');
   const [editDepartment, setEditDepartment] = useState(
-    currentUser.department || '计算机科学与技术学院'
+    currentUser.department || '智能科学与技术学院'
   );
   const [editClassName, setEditClassName] = useState(
-    currentUser.className || '计科2301班'
+    currentUser.className || '24智能1班'
   );
   const [editBio, setEditBio] = useState(
     currentUser.bio || '热爱校园生活，拾金不昧互助同学'
@@ -256,10 +257,12 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
     currentUser.birthday || '2005-01-20'
   );
   const [editAvatarUrl, setEditAvatarUrl] = useState(
-    currentUser.avatarUrl || AVATAR_PRESETS[0]
+    resolveValidAvatarUrl(currentUser.avatarUrl, currentUser.uid)
   );
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSavedToast, setProfileSavedToast] = useState<string | null>(null);
+  const [profileErrorMsg, setProfileErrorMsg] = useState<string | null>(null);
 
   // 2. Contact Admin Modal state
   const [isContactAdminOpen, setIsContactAdminOpen] = useState(false);
@@ -297,35 +300,40 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
     setEditName(currentUser.displayName.replace(/\s*\(.*?\)/g, ''));
     setEditEmail(currentUser.email);
     setEditPhone(
-      currentUser.phone || (currentUser.role === 'admin' ? '13800138000' : '13910230982')
+      currentUser.phone || (currentUser.role === 'admin' ? '13800138000' : '15033582366')
     );
-    setEditDepartment(currentUser.department || '计算机科学与技术学院');
-    setEditClassName(currentUser.className || '计科2301班');
+    setEditDepartment(currentUser.department || '智能科学与技术学院');
+    setEditClassName(currentUser.className || '24智能1班');
     setEditBio(currentUser.bio || '热爱校园生活，拾金不昧互助同学');
     setEditBirthday(currentUser.birthday || '2005-01-20');
     setEditAvatarUrl(
-      currentUser.avatarUrl ||
-        (currentUser.role === 'admin' ? AVATAR_PRESETS[4] : AVATAR_PRESETS[0])
+      resolveValidAvatarUrl(currentUser.avatarUrl, currentUser.uid)
     );
+    setProfileErrorMsg(null);
     setActiveEditField(null);
     setSubPage('edit_profile');
   };
 
-  const handleAvatarFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAvatarFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setEditAvatarUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    setProfileErrorMsg(null);
+    setUploadingAvatar(true);
+    try {
+      const result = await processAndUploadAvatarImage(currentUser.uid, file);
+      setEditAvatarUrl(result.avatarUrl);
+    } catch (err) {
+      setProfileErrorMsg(err instanceof Error ? err.message : '头像处理失败，请更换图片重试');
+    } finally {
+      setUploadingAvatar(false);
+      e.target.value = '';
+    }
   };
 
   const handleSaveProfileField = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editName.trim() || !editEmail.trim()) return;
+    if (!editName.trim() || !editEmail.trim() || uploadingAvatar) return;
+    setProfileErrorMsg(null);
     setSavingProfile(true);
     try {
       const updated = await updateUserProfileInFirestore(
@@ -342,11 +350,16 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
         },
         currentUser
       );
+      if (updated.avatarUrl) {
+        setEditAvatarUrl(updated.avatarUrl);
+      }
       onUpdateCurrentUser(updated);
       await onDataMutated();
       setActiveEditField(null);
       setProfileSavedToast('个人资料已保存更新');
       window.setTimeout(() => setProfileSavedToast(null), 2200);
+    } catch (err) {
+      setProfileErrorMsg(err instanceof Error ? err.message : '保存个人资料失败，请稍后重试');
     } finally {
       setSavingProfile(false);
     }
@@ -500,7 +513,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
               currentUser.uid,
               adminSupportChrono
             ) ||
-            'demo_student_li'
+            'student_he'
           : 'admin_shx614519';
 
       const sentMsg = await sendInSiteMessage({
@@ -658,9 +671,9 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
     }
   };
 
-  const avatarSrc =
-    currentUser.avatarUrl ||
-    (currentUser.role === 'admin' ? AVATAR_PRESETS[4] : AVATAR_PRESETS[0]);
+  const fallbackAvatarSrc =
+    currentUser.role === 'admin' ? AVATAR_PRESETS[4] : AVATAR_PRESETS[0];
+  const avatarSrc = resolveValidAvatarUrl(currentUser.avatarUrl, currentUser.uid);
 
   const cleanNickname = currentUser.displayName.replace(/\s*\(.*?\)/g, '');
 
@@ -795,7 +808,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                       黑夜模式
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {isDarkMode ? '当前已开启深色夜间护眼主题' : '切换为深色背景，夜间浏览更舒适'}
+                      {isDarkMode ? '已开启深色主题' : '跟随浅色主题'}
                     </div>
                   </div>
                 </div>
@@ -821,10 +834,10 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                   </div>
                   <div>
                     <div className="text-xs font-bold text-slate-900 dark:text-white">
-                      匹配与私信通知
+                      消息通知
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      发现高度相似物品时在消息页提醒
+                      匹配提醒与私信推送
                     </div>
                   </div>
                 </div>
@@ -869,7 +882,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                       退出登录
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      当前账号：{cleanNickname} · 点击退出并返回登录界面
+                      当前账号：{cleanNickname}
                     </div>
                   </div>
                 </div>
@@ -885,14 +898,9 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4 overflow-y-auto">
           <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-3xl shadow-2xl p-5 space-y-4 my-8 border border-slate-100 dark:border-slate-800">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  编辑发布内容
-                </h3>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  修改物品名称、地点、悬赏金额与描述
-                </p>
-              </div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                编辑帖子
+              </h3>
               <button
                 type="button"
                 onClick={() => setEditingItem(null)}
@@ -1319,7 +1327,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                 </form>
               ) : (
                 <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-center text-[11px] text-slate-400">
-                  当有同学就该帖子发来私信时，您可在此查看并直接回复
+                  暂无私信
                 </div>
               )}
             </div>
@@ -1388,6 +1396,9 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
               <img
                 src={editAvatarUrl}
                 alt="当前头像"
+                onError={(ev) => {
+                  ev.currentTarget.src = fallbackAvatarSrc;
+                }}
                 className="w-12 h-12 rounded-full object-cover border border-slate-200 dark:border-slate-700 bg-amber-50"
               />
               <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 shrink-0" />
@@ -1533,14 +1544,22 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                       <img
                         src={editAvatarUrl}
                         alt="头像预览"
+                        onError={(ev) => {
+                          ev.currentTarget.src = fallbackAvatarSrc;
+                        }}
                         className="w-16 h-16 rounded-full object-cover border-2 border-[#FF6B2C] bg-amber-50 shrink-0"
                       />
-                      <label className="px-3.5 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer">
+                      <label
+                        className={`px-3.5 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer ${
+                          uploadingAvatar ? 'opacity-60 pointer-events-none' : ''
+                        }`}
+                      >
                         <Upload className="w-4 h-4" />
-                        <span>从相册上传新头像</span>
+                        <span>{uploadingAvatar ? '正在处理并上传头像...' : '从相册上传新头像'}</span>
                         <input
                           type="file"
                           accept="image/jpeg,image/png,image/webp"
+                          disabled={uploadingAvatar}
                           onChange={handleAvatarFileUpload}
                           className="hidden"
                         />
@@ -1595,7 +1614,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                         type="text"
                         value={editDepartment}
                         onChange={(e) => setEditDepartment(e.target.value)}
-                        placeholder="例如：计算机科学与技术学院"
+                        placeholder="例如：智能科学与技术学院"
                         className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-slate-800 dark:text-white border border-slate-200 dark:border-slate-700 rounded-2xl focus:outline-none focus:border-[#FF6B2C]"
                       />
                     </div>
@@ -1607,7 +1626,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                         type="text"
                         value={editClassName}
                         onChange={(e) => setEditClassName(e.target.value)}
-                        placeholder="例如：计科2301班"
+                        placeholder="例如：24智能1班"
                         className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-slate-800 dark:text-white border border-slate-200 dark:border-slate-700 rounded-2xl focus:outline-none focus:border-[#FF6B2C]"
                       />
                     </div>
@@ -1631,7 +1650,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                 {activeEditField === 'phone' && (
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
-                      手机号码（仅自己可见，不会在个人主页公开）
+                      手机号码
                     </label>
                     <input
                       type="tel"
@@ -1646,7 +1665,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                 {activeEditField === 'email' && (
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
-                      电子邮箱（仅自己可见，不会在个人主页公开）
+                      电子邮箱
                     </label>
                     <input
                       type="email"
@@ -1658,21 +1677,30 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
                   </div>
                 )}
 
+                {profileErrorMsg && (
+                  <div className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300 font-semibold">
+                    {profileErrorMsg}
+                  </div>
+                )}
+
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setActiveEditField(null)}
+                    onClick={() => {
+                      setProfileErrorMsg(null);
+                      setActiveEditField(null);
+                    }}
                     className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                   >
                     取消
                   </button>
                   <button
                     type="submit"
-                    disabled={savingProfile}
+                    disabled={savingProfile || uploadingAvatar}
                     className="px-5 py-2 rounded-xl bg-[#FF6B2C] hover:bg-[#E85A1E] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>{savingProfile ? '保存中...' : '保存'}</span>
+                    <span>{uploadingAvatar ? '处理中...' : savingProfile ? '保存中...' : '保存'}</span>
                   </button>
                 </div>
               </form>
@@ -1721,6 +1749,9 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
             <img
               src={avatarSrc}
               alt={cleanNickname}
+              onError={(ev) => {
+                ev.currentTarget.src = fallbackAvatarSrc;
+              }}
               className="w-[74px] h-[74px] rounded-full object-cover border-2 border-white/85 bg-amber-100 shadow-md shrink-0"
             />
             <div className="min-w-0 flex-1 space-y-1">
@@ -1967,7 +1998,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
             </div>
 
             <div className="px-3 py-1.5 rounded-2xl bg-white/15 backdrop-blur-xs text-white text-[11px] font-bold">
-              悬赏由当面核销自动结算
+              核销自动结算
             </div>
           </div>
 
@@ -2170,14 +2201,9 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
         {/* Dedicated Page Item List */}
         <div className="space-y-2.5">
           {listItems.length === 0 ? (
-            <div className="bg-white dark:bg-slate-900 rounded-3xl py-14 px-4 text-center space-y-2 border border-slate-200/70 dark:border-slate-800">
-              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                暂无{pageTitle}记录
-              </div>
-              <div className="text-[11px] text-slate-400">
-                {subPage === 'browsing_history'
-                  ? '在首页点击任意失物或拾物帖子即可自动记录浏览足迹'
-                  : '可点击底部中间的「+」按钮发布失物或拾物信息'}
+            <div className="bg-white dark:bg-slate-900 rounded-3xl py-14 px-4 text-center border border-slate-200/70 dark:border-slate-800">
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                暂无{pageTitle}
               </div>
             </div>
           ) : (
@@ -2349,6 +2375,9 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
             <img
               src={avatarSrc}
               alt={cleanNickname}
+              onError={(ev) => {
+                ev.currentTarget.src = fallbackAvatarSrc;
+              }}
               className="w-full h-full object-cover"
             />
             <div className="absolute bottom-0 inset-x-0 bg-[#FFE14D]/95 py-0.5 text-[9px] font-bold text-slate-900 text-center tracking-tight">
@@ -2416,7 +2445,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
             </div>
             <div className="flex items-center gap-2">
               <span className="text-xs text-slate-600 dark:text-slate-300 font-medium">
-                查看捡到的物品、在找的物品、互助评价与编辑资料
+                发布记录 · 互助评价 · 个人资料
               </span>
             </div>
           </div>
@@ -2495,7 +2524,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
             <div>
               <div className="text-sm font-black text-slate-950 dark:text-white">我的钱包</div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                领取的悬赏赏金自动入账 · 查看余额与出入账明细
+                赏金余额与账单明细
               </div>
             </div>
           </div>
@@ -2540,8 +2569,8 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                 {currentUser.role === 'admin'
-                  ? '审核认领申请与管理线下当面交接凭证'
-                  : '查看认领进度与出示线下当面交接凭证'}
+                  ? '审核申请与交接核销'
+                  : '进度追踪与当面交接凭证'}
               </div>
             </div>
           </div>

@@ -16,7 +16,7 @@
 import nodeCrypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { SEED_USERS } from '../src/data/seedData.ts';
-import { UserProfile } from '../src/types/models.ts';
+import type { UserProfile } from '../src/types/models.ts';
 
 const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1 } as const;
 const PASSWORD_KEY_LEN = 64;
@@ -34,34 +34,29 @@ export interface SaltedPasswordCredential {
 }
 
 /**
- * Precomputed per-account salted scrypt hashes for the 5 preset accounts.
+ * Precomputed per-account salted scrypt hashes for the 4 preset accounts (admin + 3 students).
  * Plaintext credentials never appear in source code or frontend bundles.
  */
 export const PRESET_PASSWORD_CREDENTIALS: Record<string, SaltedPasswordCredential> = {
   admin_shx614519: {
-    saltHex: '37f0fe830d2ca2da5bdd4561df764679',
+    saltHex: '144b78805ac90693608527679a273fd0',
     hashHex:
-      'cb2f1b539dd7e420303f51a285f74f893d4b3d2a539d46b97bb881db02969052fa541e51ec88a713f2da3c9fea4f9002f5d20edd85d2eed2476c494084797346',
+      'ffcd4fd455d6c8a76fcfb67457e82b715b2a686e277fb6991b2cfa567a7a84083fee6a257b67526dddb27362781bedf64419033cb8b3a9c512c78b0daf012fcf',
   },
-  demo_student_li: {
-    saltHex: 'e4f42f2b5c8c58e714444011c603f73e',
+  student_he: {
+    saltHex: 'f33473e1c77ea624018ddaa57cebee08',
     hashHex:
-      '360d54e0e3cf18f1b857489a2bb173e190fc2fcd534b23866da9e8a6587dac9ad214a1b070ba1b3fbfab10311e63a92c1db434a7603818dc8fad500f84875a5a',
+      '1d61b7084a29f26e5416af4ede5db022167cbe57f0c7ae459d6b678b2ef5272ca90f6e29b018f22a833ecbc889d0b9df4caded514776ea645468dbc1616874cc',
   },
-  student_chen: {
-    saltHex: '0972191c3567a68a9d73e02a565f4b5b',
+  student_yang: {
+    saltHex: 'bd8f4cc794b10bb376a0bdd30b8b8c35',
     hashHex:
-      '8dd907a708efc3f09a4e89927a6fbafbc2ff1bd621aca3a09bdcc39670de4ebafb515e091b831f4026260def54c939b4893e106d62de9dc681b6d3397b063d9f',
+      '208bc0ae78aef6cd4b29927b6c2a20d04de0ea6d5b60073775224baebf6759d2a477f9b940abad897474c1f8fc4fadc6cb8eac78ed735566c6746895f3740060',
   },
-  student_wang: {
-    saltHex: 'de84026ed70881b658794a2cef220319',
+  student_liu: {
+    saltHex: 'e2d478953e7569cb77032c6e02ed0892',
     hashHex:
-      'd8bf828f85b0499d93d626dd3e3edb5715e7946322df16802cf5584d4eb1701ba8ab0ead6ff72f4cf6d26804f0f88d7d60134d0c7fb1b622666a6f8fb5ca4029',
-  },
-  student_lin: {
-    saltHex: 'ff1f6ccb10fd43d255c9ef7b25f469bd',
-    hashHex:
-      'c47f91aad272142279210c6bda3610daa01bd3b864a8b962ae8d322f2f0445bf6ebc1804179eccf5f9db3cf2a01eedc51845d33c7bd27b535795e422b341c75f',
+      '49c4b748e4d22744fdcc409e7114e844e0f8d2d5d73f28afcbbdd2c6a94adc0ac0bc3a9e4a08d2e97732f79f9edc694ede4cb2f15dee14e92d25cd0711e3db90',
   },
 };
 
@@ -92,12 +87,18 @@ export function normalizeIdentifier(raw: string): string {
 export function findPresetUserByAccountIdentifier(accountInput: string): UserProfile | undefined {
   const normalized = normalizeIdentifier(accountInput);
   if (!normalized) return undefined;
+  const normalizedDigits = normalized.replace(/[\s\-()]/g, '').replace(/^\+?86/, '');
 
   return SEED_USERS.find((u) => {
     const candidates = [u.studentId, u.displayName, u.email, u.phone, u.uid]
       .filter((v): v is string => Boolean(v))
       .map((v) => v.trim().toLowerCase());
-    return candidates.includes(normalized);
+    if (candidates.includes(normalized)) return true;
+    if (normalizedDigits && u.phone) {
+      const userDigits = u.phone.replace(/[\s\-()]/g, '').replace(/^\+?86/, '');
+      if (userDigits === normalizedDigits) return true;
+    }
+    return false;
   });
 }
 
@@ -147,7 +148,7 @@ export function verifyPasswordLogin(
       ok: false,
       status: 400,
       code: 'EMPTY_ACCOUNT',
-      error: '请输入学工号、姓名或校园邮箱',
+      error: '请输入账号 ID、手机号或邮箱',
     };
   }
 
@@ -232,6 +233,25 @@ export function verifyPasswordLogin(
   };
 }
 
+function stripWrappingQuotes(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function inferDefaultSmtpHost(userEmail: string): string {
+  const lower = userEmail.toLowerCase();
+  if (lower.endsWith('@163.com')) return 'smtp.163.com';
+  if (lower.endsWith('@126.com')) return 'smtp.126.com';
+  if (lower.endsWith('@qq.com')) return 'smtp.qq.com';
+  return 'smtp.gmail.com';
+}
+
 export function getSmtpConfiguration(): {
   host: string;
   port: number;
@@ -239,11 +259,16 @@ export function getSmtpConfiguration(): {
   pass: string;
   configured: boolean;
 } {
-  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim() || 'smtp.gmail.com';
-  const parsedPort = Number(process.env.SMTP_PORT || 465);
+  const user = stripWrappingQuotes(process.env.SMTP_USER || '');
+  const rawHost = stripWrappingQuotes(process.env.SMTP_HOST || '');
+  const host = rawHost || inferDefaultSmtpHost(user);
+  const parsedPort = Number(stripWrappingQuotes(process.env.SMTP_PORT || '465'));
   const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 465;
-  const user = (process.env.SMTP_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || '').trim();
+  const rawPass = stripWrappingQuotes(process.env.SMTP_PASS || '');
+  // Google App Passwords are displayed as 4x4 space-separated groups; strip internal spaces for Gmail SMTP
+  const pass = host.toLowerCase().includes('gmail.com')
+    ? rawPass.replace(/\s+/g, '')
+    : rawPass;
   return {
     host,
     port,
@@ -378,16 +403,30 @@ export async function sendEmailVerificationCode(
       message: '验证码已发送至绑定邮箱，10 分钟内有效',
       expiresInSeconds: Math.floor(EMAIL_CODE_TTL_MS / 1000),
     };
-  } catch (err) {
+  } catch (err: any) {
     // Do not retain an undelivered code record
     activeEmailCodesByEmail.delete(normalizedEmail);
+    const errCode = typeof err?.code === 'string' ? err.code : '';
+    const responseCode = typeof err?.responseCode === 'number' ? err.responseCode : 0;
     const errMsg = err instanceof Error ? err.message : String(err);
-    console.error('[Auth SMTP Error] Failed to deliver verification code:', errMsg);
+    console.error('[Auth SMTP Error] Failed to deliver verification code:', errCode, responseCode, errMsg);
+
+    let safeReason = '请稍后重试或检查 SMTP 配置';
+    if (errCode === 'EAUTH' || responseCode === 535 || responseCode === 534) {
+      safeReason = `SMTP 账号或授权码/应用专用密码认证失败（${smtp.host}:${smtp.port}，错误码 ${responseCode || errCode}）`;
+    } else if (responseCode === 554 || responseCode === 550) {
+      safeReason = `发件邮箱服务商拒收该邮件（${smtp.host}，错误码 ${responseCode}）`;
+    } else if (['ENOTFOUND', 'ECONNECTION', 'ETIMEDOUT', 'ECONNREFUSED', 'ESOCKET'].includes(errCode)) {
+      safeReason = `无法连接 SMTP 服务器（${smtp.host}:${smtp.port}，错误码 ${errCode}）`;
+    } else if (errCode || responseCode) {
+      safeReason = `SMTP 服务异常（${smtp.host}:${smtp.port}，错误码 ${responseCode || errCode}）`;
+    }
+
     return {
       ok: false,
       status: 502,
       code: 'SMTP_SEND_FAILED',
-      error: '邮件发送失败，请稍后重试或联系管理员检查 SMTP 配置',
+      error: `邮件发送失败：${safeReason}`,
     };
   }
 }
@@ -512,3 +551,284 @@ export function verifyEmailCodeLogin(
     user: matchedUser,
   };
 }
+
+// ============================================================================
+// Server-Side SMS Verification Code (Phone OTP) Lifecycle
+// ============================================================================
+
+export interface SmsVerificationCodeRecord {
+  uid: string;
+  phone: string;
+  codeSaltHex: string;
+  codeHashHex: string;
+  expiresAtMs: number;
+  attemptsRemaining: number;
+  createdAtMs: number;
+}
+
+const activeSmsCodesByPhone = new Map<string, SmsVerificationCodeRecord>();
+
+export function normalizePhone(raw: string): string {
+  return String(raw || '').replace(/[\s\-()]/g, '').trim();
+}
+
+export function findPresetUserByPhone(phoneInput: string): UserProfile | undefined {
+  const normalized = normalizePhone(phoneInput);
+  if (!normalized) return undefined;
+  return SEED_USERS.find((u) => normalizePhone(u.phone || '') === normalized);
+}
+
+function isSafeExternalHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.endsWith('.internal') ||
+      host.endsWith('.local')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getSmsConfiguration(): {
+  providerUrl: string;
+  apiKey: string;
+  configured: boolean;
+} {
+  const providerUrl = (process.env.SMS_PROVIDER_URL || '').trim();
+  const apiKey = (process.env.SMS_API_KEY || '').trim();
+  const configured = Boolean(providerUrl && apiKey && isSafeExternalHttpsUrl(providerUrl));
+  return {
+    providerUrl,
+    apiKey,
+    configured,
+  };
+}
+
+export type SendSmsCodeResult =
+  | {
+      ok: true;
+      status: 200;
+      message: string;
+      expiresInSeconds: number;
+    }
+  | {
+      ok: false;
+      status: 400 | 404 | 422 | 502;
+      code: 'INVALID_PHONE' | 'PHONE_NOT_BOUND' | 'SMS_NOT_CONFIGURED' | 'SMS_SEND_FAILED';
+      error: string;
+    };
+
+export async function sendSmsVerificationCode(
+  phoneInput: string
+): Promise<SendSmsCodeResult> {
+  const normalizedPhone = normalizePhone(phoneInput);
+  if (!/^1[3-9]\d{9}$/.test(normalizedPhone)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PHONE',
+      error: '请输入有效的 11 位中国大陆手机号',
+    };
+  }
+
+  const matchedUser = findPresetUserByPhone(normalizedPhone);
+  if (!matchedUser) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'PHONE_NOT_BOUND',
+      error: '该手机号未绑定校园账号',
+    };
+  }
+
+  const sms = getSmsConfiguration();
+  if (!sms.configured) {
+    return {
+      ok: false,
+      status: 422,
+      code: 'SMS_NOT_CONFIGURED',
+      error: '手机短信验证码暂未开通（短信服务未配置）',
+    };
+  }
+
+  const code = String(nodeCrypto.randomInt(100000, 1000000));
+  const codeSaltHex = nodeCrypto.randomBytes(16).toString('hex');
+  const codeHashHex = deriveScryptHex(code, codeSaltHex, OTP_KEY_LEN);
+  const nowMs = Date.now();
+
+  activeSmsCodesByPhone.set(normalizedPhone, {
+    uid: matchedUser.uid,
+    phone: normalizedPhone,
+    codeSaltHex,
+    codeHashHex,
+    expiresAtMs: nowMs + EMAIL_CODE_TTL_MS,
+    attemptsRemaining: EMAIL_CODE_MAX_ATTEMPTS,
+    createdAtMs: nowMs,
+  });
+
+  try {
+    const resp = await fetch(sms.providerUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sms.apiKey}`,
+      },
+      body: JSON.stringify({
+        phone: normalizedPhone,
+        code,
+        template: 'campus_login_otp',
+        ttlMinutes: 10,
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error(`SMS provider returned HTTP ${resp.status}`);
+    }
+    return {
+      ok: true,
+      status: 200,
+      message: '验证码已发送至绑定手机号，10 分钟内有效',
+      expiresInSeconds: Math.floor(EMAIL_CODE_TTL_MS / 1000),
+    };
+  } catch (err) {
+    activeSmsCodesByPhone.delete(normalizedPhone);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error('[Auth SMS Error] Failed to deliver verification code:', errMsg);
+    return {
+      ok: false,
+      status: 502,
+      code: 'SMS_SEND_FAILED',
+      error: '短信发送失败，请稍后重试或改用密码登录',
+    };
+  }
+}
+
+export type VerifySmsCodeResult =
+  | { ok: true; status: 200; user: UserProfile }
+  | {
+      ok: false;
+      status: 400 | 401 | 404 | 429;
+      code:
+        | 'INVALID_PHONE'
+        | 'PHONE_NOT_BOUND'
+        | 'INVALID_CODE_FORMAT'
+        | 'CODE_NOT_FOUND'
+        | 'CODE_EXPIRED'
+        | 'ATTEMPTS_EXHAUSTED'
+        | 'INVALID_CODE';
+      error: string;
+      attemptsRemaining?: number;
+    };
+
+export function verifySmsCodeLogin(
+  phoneInput: string,
+  codeInput: string,
+  nowMs: number = Date.now()
+): VerifySmsCodeResult {
+  const normalizedPhone = normalizePhone(phoneInput);
+  const trimmedCode = String(codeInput || '').trim();
+
+  if (!/^1[3-9]\d{9}$/.test(normalizedPhone)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PHONE',
+      error: '请输入有效的 11 位中国大陆手机号',
+    };
+  }
+
+  const matchedUser = findPresetUserByPhone(normalizedPhone);
+  if (!matchedUser) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'PHONE_NOT_BOUND',
+      error: '该手机号未绑定校园账号',
+    };
+  }
+
+  if (!/^\d{6}$/.test(trimmedCode)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_CODE_FORMAT',
+      error: '请输入 6 位数字验证码',
+    };
+  }
+
+  const record = activeSmsCodesByPhone.get(normalizedPhone);
+  if (!record) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'CODE_NOT_FOUND',
+      error: '验证码不存在或已失效，请先获取验证码',
+    };
+  }
+
+  if (nowMs > record.expiresAtMs) {
+    activeSmsCodesByPhone.delete(normalizedPhone);
+    return {
+      ok: false,
+      status: 400,
+      code: 'CODE_EXPIRED',
+      error: '验证码已过期，请重新获取',
+    };
+  }
+
+  if (record.attemptsRemaining <= 0) {
+    activeSmsCodesByPhone.delete(normalizedPhone);
+    return {
+      ok: false,
+      status: 429,
+      code: 'ATTEMPTS_EXHAUSTED',
+      attemptsRemaining: 0,
+      error: '验证码错误次数已达上限，请重新获取',
+    };
+  }
+
+  const derivedHex = deriveScryptHex(trimmedCode, record.codeSaltHex, OTP_KEY_LEN);
+  const matched = timingSafeHexEqual(derivedHex, record.codeHashHex);
+
+  if (!matched) {
+    record.attemptsRemaining -= 1;
+    if (record.attemptsRemaining <= 0) {
+      activeSmsCodesByPhone.delete(normalizedPhone);
+      return {
+        ok: false,
+        status: 429,
+        code: 'ATTEMPTS_EXHAUSTED',
+        attemptsRemaining: 0,
+        error: '验证码错误次数已达上限，请重新获取',
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      code: 'INVALID_CODE',
+      attemptsRemaining: record.attemptsRemaining,
+      error: `验证码不正确，还可尝试 ${record.attemptsRemaining} 次`,
+    };
+  }
+
+  activeSmsCodesByPhone.delete(normalizedPhone);
+  return {
+    ok: true,
+    status: 200,
+    user: matchedUser,
+  };
+}
+

@@ -271,3 +271,126 @@ export async function uploadCleanedImageToStorage(
     };
   }
 }
+
+/**
+ * Validates, EXIF-strips, center-crops into a crisp square avatar, and uploads to Firebase Storage.
+ * If Cloud Storage is unavailable or times out, falls back to a compact JPEG Data URL guaranteed
+ * to stay under 58,000 characters so Firestore persistence never truncates or corrupts the image.
+ */
+export async function processAndUploadAvatarImage(
+  uid: string,
+  file: File
+): Promise<{ avatarUrl: string; uploadedToCloudStorage: boolean }> {
+  const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+  if (!allowedTypes.includes(file.type)) {
+    throw new Error('仅支持上传 JPG、PNG 或 WebP 格式的头像图片');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('头像图片大小不能超过 10MB');
+  }
+
+  const rawBuffer = await file.arrayBuffer();
+  const hashBuffer = await crypto.subtle.digest('SHA-256', rawBuffer);
+  const sha256 = Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  const bitmapUrl = URL.createObjectURL(file);
+  let cleanBlob: Blob;
+  let compactDataUrl = '';
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('无法读取所选图片，请重新选择有效图片文件'));
+      el.src = bitmapUrl;
+    });
+
+    const srcW = img.width || 256;
+    const srcH = img.height || 256;
+    const cropSize = Math.min(srcW, srcH);
+    const sx = Math.floor((srcW - cropSize) / 2);
+    const sy = Math.floor((srcH - cropSize) / 2);
+
+    const renderSquare = (targetDim: number, quality: number) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = targetDim;
+      canvas.height = targetDim;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器 Canvas 不可用，无法处理头像');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetDim, targetDim);
+      ctx.drawImage(img, sx, sy, cropSize, cropSize, 0, 0, targetDim, targetDim);
+      return {
+        canvas,
+        dataUrl: canvas.toDataURL('image/jpeg', quality),
+      };
+    };
+
+    const tiers: Array<{ dim: number; quality: number }> = [
+      { dim: 256, quality: 0.84 },
+      { dim: 192, quality: 0.78 },
+      { dim: 160, quality: 0.72 },
+      { dim: 128, quality: 0.65 },
+    ];
+
+    let chosenCanvas: HTMLCanvasElement | null = null;
+    for (const tier of tiers) {
+      const rendered = renderSquare(tier.dim, tier.quality);
+      chosenCanvas = rendered.canvas;
+      compactDataUrl = rendered.dataUrl;
+      if (compactDataUrl.length <= 58000) {
+        break;
+      }
+    }
+
+    if (!chosenCanvas || !compactDataUrl || compactDataUrl.length > 64000) {
+      throw new Error('头像压缩后体积仍过大，请选择更简洁的图片');
+    }
+
+    cleanBlob = await new Promise<Blob>((resolve, reject) => {
+      chosenCanvas!.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('头像重编码失败'))),
+        'image/jpeg',
+        0.82
+      );
+    });
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
+
+  await ensureAnonymousOrActiveSession();
+  const safeUid = (uid || 'user').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const storagePath = `avatars/${safeUid}/${sha256.slice(0, 20)}.jpg`;
+
+  try {
+    const storageRef = ref(storage, storagePath);
+    const uploadPromise = (async () => {
+      await uploadBytes(storageRef, cleanBlob, {
+        contentType: 'image/jpeg',
+        customMetadata: {
+          sha256,
+          exifStripped: 'true',
+        },
+      });
+      const downloadUrl = await getDownloadURL(storageRef);
+      return { avatarUrl: downloadUrl, uploadedToCloudStorage: true };
+    })();
+
+    const timeoutPromise = new Promise<{ avatarUrl: string; uploadedToCloudStorage: boolean }>(
+      (_, reject) => {
+        setTimeout(() => reject(new Error('Avatar Cloud Storage upload timeout (3.5s)')), 3500);
+      }
+    );
+
+    return await Promise.race([uploadPromise, timeoutPromise]);
+  } catch (err) {
+    console.warn('Avatar Cloud Storage upload fallback to compact Data URL:', err);
+    return {
+      avatarUrl: compactDataUrl,
+      uploadedToCloudStorage: false,
+    };
+  }
+}
+

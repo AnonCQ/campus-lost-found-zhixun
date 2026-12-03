@@ -11,16 +11,16 @@
 
 import {
   ALGORITHM_VERSION,
-  CampusCategory,
+  type CampusCategory,
   DEFAULT_MATCHING_CONFIG,
-  ImageEmbedding,
-  LostFoundItem,
-  MatchingWeightsConfig,
-  MatchRecord,
+  type ImageEmbedding,
+  type LostFoundItem,
+  type MatchingWeightsConfig,
+  type MatchRecord,
   MAX_VECTOR_CANDIDATES,
-  RecallSource,
-  SevenDimensionScores,
-} from '../types/models';
+  type RecallSource,
+  type SevenDimensionScores,
+} from '../types/models.ts';
 
 export function getDeterministicMatchId(lostId: string, foundId: string): string {
   const cleanLost = lostId.replace(/[^a-zA-Z0-9_-]/g, '_');

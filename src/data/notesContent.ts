@@ -19,8 +19,8 @@ export const NOTES_SECTIONS = {
     {
       module: '物品识别 (P0-1)',
       targetSpec: 'Ultralytics YOLO26n (yolo26n.pt)',
-      currentBuild: "Gemini Vision (统一模型常量 GEMINI_MODEL = 'gemini-4-carbon')",
-      note: '输出原始类别、置信度、边界框与推理耗时，通过可配置 MODEL_TO_CAMPUS_CATEGORY_MAP 映射至 8 大校园标准类别；低置信度或未登录类别返回 unknown 并支持人工纠错，前端不做虚假 YOLO/CLIP 宣称。',
+      currentBuild: "Gemini Flash 零样本目标检测 (统一模型常量 GEMINI_MODEL = 'gemini-4-hydrogen')",
+      note: '支持单图多目标零样本定位（box_2d 坐标转 [x1,y1,x2,y2] 边界框）、中文物品标签、颜色与品牌抽取，通过可配置 MODEL_TO_CAMPUS_CATEGORY_MAP 映射至校园标准类别；低置信度或未登录类别返回 unknown 并支持人工纠错。',
     },
     {
       module: '特征缓存与相似度检索 (P0-2)',

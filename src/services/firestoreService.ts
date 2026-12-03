@@ -309,6 +309,22 @@ export async function getOrEncodeCachedEmbedding(params: {
   return { embedding: newEmbedding, cacheHit: false };
 }
 
+function sanitizeAvatarUrl(raw: string | undefined, fallback: string | undefined): string | undefined {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (/^data:image\/(jpeg|jpg|png|webp|svg\+xml);base64,/i.test(trimmed)) {
+    if (trimmed.length > 65536) {
+      throw new Error('头像图片体积过大，请重新选择图片后保存');
+    }
+    return trimmed;
+  }
+  if (/^(https?:\/\/|\/)/i.test(trimmed)) {
+    return trimmed.slice(0, 2048);
+  }
+  return fallback;
+}
+
 export async function updateUserProfileInFirestore(
   uid: string,
   updates: {
@@ -326,6 +342,7 @@ export async function updateUserProfileInFirestore(
 ): Promise<UserProfile> {
   await ensureAnonymousOrActiveSession();
   const now = new Date().toISOString();
+  const safeAvatarUrl = sanitizeAvatarUrl(updates.avatarUrl, currentProfile.avatarUrl);
   const updated: UserProfile = {
     ...currentProfile,
     uid,
@@ -342,8 +359,7 @@ export async function updateUserProfileInFirestore(
       updates.bio !== undefined ? updates.bio.trim().slice(0, 280) : currentProfile.bio,
     birthday:
       updates.birthday !== undefined ? updates.birthday.trim().slice(0, 30) : currentProfile.birthday,
-    avatarUrl:
-      updates.avatarUrl !== undefined ? updates.avatarUrl.trim().slice(0, 1000) : currentProfile.avatarUrl,
+    avatarUrl: safeAvatarUrl,
     updatedAt: now,
   };
   const path = `users/${uid}`;
@@ -1022,6 +1038,12 @@ export async function publishItemWithRecognitionWorkflow(params: {
         Array.isArray(recogData.bbox) && recogData.bbox.length === 4
           ? (recogData.bbox.slice(0, 4) as [number, number, number, number])
           : [0, 0, 0, 0],
+      detectedObjects: Array.isArray(recogData.detectedObjects)
+        ? recogData.detectedObjects.slice(0, 10)
+        : undefined,
+      visualDescription: recogData.visualDescription
+        ? String(recogData.visualDescription).slice(0, 500)
+        : undefined,
       extractedColor: recogData.color || params.color || '未知',
       extractedBrand: recogData.brand || params.brand || '',
       extractedKeywords: Array.isArray(recogData.keywords) ? recogData.keywords.slice(0, 12) : [],
@@ -1046,6 +1068,8 @@ export async function publishItemWithRecognitionWorkflow(params: {
       fallbackReason: succeededTask.fallbackReason,
       confidence: succeededTask.confidence,
       bbox: succeededTask.bbox,
+      detectedObjects: succeededTask.detectedObjects,
+      visualDescription: succeededTask.visualDescription,
       latencyMs,
       status: 'matching',
       updatedAt: succeededTask.updatedAt,
@@ -1156,6 +1180,12 @@ export async function retryRecognitionTask(
         Array.isArray(data.bbox) && data.bbox.length === 4
           ? (data.bbox.slice(0, 4) as [number, number, number, number])
           : [0, 0, 0, 0],
+      detectedObjects: Array.isArray(data.detectedObjects)
+        ? data.detectedObjects.slice(0, 10)
+        : undefined,
+      visualDescription: data.visualDescription
+        ? String(data.visualDescription).slice(0, 500)
+        : undefined,
       cacheHit: embResult ? embResult.cacheHit : task.cacheHit,
       embeddingId: embResult ? embResult.embedding.id : item.embeddingId,
       latencyMs: Math.round(data.latencyMs || performance.now() - t0),
@@ -1177,6 +1207,8 @@ export async function retryRecognitionTask(
         fallbackReason: succeeded.fallbackReason,
         confidence: succeeded.confidence,
         bbox: succeeded.bbox,
+        detectedObjects: succeeded.detectedObjects,
+        visualDescription: succeeded.visualDescription,
         latencyMs: succeeded.latencyMs,
         updatedAt: succeeded.updatedAt,
       })

@@ -3,9 +3,9 @@
  *
  * Implements the layered backend architecture (Routes / Services / Models):
  * - Firebase Admin SDK token verification & idempotent 12-item deterministic seed (POST /api/seed)
- * - P0-1 Vision Recognition & Configurable Campus Category Mapping (using GEMINI_MODEL = 'gemini-4-carbon')
+ * - P0-1 Vision Recognition & Configurable Campus Category Mapping (using GEMINI_MODEL = 'gemini-4-hydrogen')
  * - P0-2 L2-Normalized Image Feature Vector Encoding & SHA-256 Deduplication Support
- * - P1-1 Explainable Match Reasoning (using GEMINI_MODEL = 'gemini-4-carbon')
+ * - P1-1 Explainable Match Reasoning (using GEMINI_MODEL = 'gemini-4-hydrogen')
  * - P1-3 Independent Evaluation Benchmark Endpoint
  */
 
@@ -17,7 +17,7 @@ import fs from 'fs';
 import path from 'path';
 import nodeCrypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
@@ -33,21 +33,36 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from './src/firebase-applet-config.json' with { type: 'json' };
 import {
+  getSmsConfiguration,
   getSmtpConfiguration,
   sendEmailVerificationCode,
+  sendSmsVerificationCode,
   verifyEmailCodeLogin,
   verifyPasswordLogin,
+  verifySmsCodeLogin,
 } from './server/authStore.ts';
 import {
   ADMIN_WHITELIST_EMAIL,
-  AuditLog,
+  type AuditLog,
+  type ClaimRecord,
+  type DetectedObjectBox,
   EMBEDDING_MODEL_VERSION,
   GEMINI_MODEL,
+  type ImageEmbedding,
+  type LostFoundItem,
   mapRawClassToCampusCategory,
+  type MatchRecord,
   MODEL_TO_CAMPUS_CATEGORY_MAP,
   RECOGNITION_MODEL_VERSION,
-  UserProfile,
+  type UserProfile,
 } from './src/types/models.ts';
+import { campusRagService } from './server/ragService.ts';
+import {
+  AgentServiceError,
+  getAgentStatusPayload,
+  type LiveCampusSnapshot,
+  runCampusAgentChat,
+} from './server/agentService.ts';
 import {
   extractColors,
   extractBrands,
@@ -92,6 +107,26 @@ async function ensureServerClientAuth(): Promise<void> {
       // Proceed if anonymous sign-in is already active or handled
     }
   }
+}
+
+async function loadLiveCampusSnapshot(): Promise<LiveCampusSnapshot> {
+  await ensureServerClientAuth();
+  const [usersSnap, itemsSnap, embeddingsSnap, matchesSnap, claimsSnap] = await Promise.all([
+    getDocs(collection(serverClientDb, 'users')),
+    getDocs(collection(serverClientDb, 'items')),
+    getDocs(collection(serverClientDb, 'image_embeddings')),
+    getDocs(collection(serverClientDb, 'matches')),
+    getDocs(collection(serverClientDb, 'claims')),
+  ]);
+  return {
+    users: usersSnap.docs.map((d) => ({ uid: d.id, ...(d.data() as object) }) as UserProfile),
+    items: itemsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as LostFoundItem),
+    embeddings: embeddingsSnap.docs.map(
+      (d) => ({ id: d.id, ...(d.data() as object) }) as ImageEmbedding
+    ),
+    matches: matchesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as MatchRecord),
+    claims: claimsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as ClaimRecord),
+  };
 }
 
 // Initialize @google/genai client (Server-Side Only)
@@ -365,12 +400,20 @@ async function executeDeterministicServerSeed(
     const expectedSeedEmbeddingIds = new Set(
       SEED_ITEMS.map((item) => item.embeddingId).filter((id): id is string => Boolean(id))
     );
+    const LEGACY_RETIRED_USER_UIDS = [
+      'demo_student_li',
+      'student_chen',
+      'student_wang',
+      'student_lin',
+    ];
+    const expectedSeedUserUids = SEED_USERS.map((u) => u.uid);
 
     // 1. Try firebase-admin first
     try {
-      const [existingItemsSnap, existingEmbSnap] = await Promise.all([
+      const [existingItemsSnap, existingEmbSnap, existingUsersSnap] = await Promise.all([
         adminDb.collection('items').get(),
         adminDb.collection('image_embeddings').get(),
+        adminDb.collection('users').get(),
       ]);
       const allRealEmbeddingsValid =
         existingEmbSnap.size === expectedSeedEmbeddingIds.size &&
@@ -384,13 +427,24 @@ async function executeDeterministicServerSeed(
           );
         });
 
-      const hasRound12ScenePhotosAndSingletons =
+      const existingUserDocsById = new Map(existingUsersSnap.docs.map((d) => [d.id, d.data()]));
+      const usersRosterMigrated =
+        expectedSeedUserUids.every((uid) => existingUserDocsById.has(uid)) &&
+        existingUserDocsById.get('admin_shx614519')?.displayName === '苏老师' &&
+        existingUserDocsById.get('student_he')?.studentId === '2024900330' &&
+        existingUserDocsById.get('student_yang')?.studentId === '2024900348' &&
+        existingUserDocsById.get('student_yang')?.email === 'zhuxun6072@gmail.com' &&
+        existingUserDocsById.get('student_liu')?.studentId === '2024900341' &&
+        existingUserDocsById.get('student_liu')?.email === '3088104142@qq.com' &&
+        LEGACY_RETIRED_USER_UIDS.every((uid) => !existingUserDocsById.has(uid));
+
+      const hasLatestScenePhotosAndOwners =
         existingItemsSnap.size === SEED_ITEMS.length &&
         existingItemsSnap.docs.some(
           (d) =>
             d.id === 'demo_found_01' &&
             String(d.data()?.imageUrl || '').includes('found_angle_') &&
-            d.data()?.ownerUid === 'student_wang'
+            d.data()?.ownerUid === 'student_liu'
         ) &&
         existingItemsSnap.docs.some(
           (d) =>
@@ -400,8 +454,13 @@ async function executeDeterministicServerSeed(
         existingItemsSnap.docs.some((d) => d.id === 'demo_lost_07') &&
         existingItemsSnap.docs.some((d) => d.id === 'demo_found_08');
 
-      if (mode === 'if_empty' && hasRound12ScenePhotosAndSingletons && allRealEmbeddingsValid) {
-        // Clean any audit residue item (红色雨伞) and ensure SEED_USERS reconciled wallet transactions are synced
+      if (
+        mode === 'if_empty' &&
+        hasLatestScenePhotosAndOwners &&
+        allRealEmbeddingsValid &&
+        usersRosterMigrated
+      ) {
+        // Clean any audit residue item (红色雨伞) and ensure SEED_USERS are synced
         for (const d of existingItemsSnap.docs) {
           if (String(d.data()?.title || '').includes('红色雨伞')) {
             await d.ref.delete();
@@ -452,6 +511,11 @@ async function executeDeterministicServerSeed(
       }
 
       const writeBatchAdmin = adminDb.batch();
+      for (const retiredUid of LEGACY_RETIRED_USER_UIDS) {
+        if (existingUserDocsById.has(retiredUid)) {
+          writeBatchAdmin.delete(adminDb.collection('users').doc(retiredUid));
+        }
+      }
       for (const u of SEED_USERS) {
         writeBatchAdmin.set(adminDb.collection('users').doc(u.uid), stripUndefined(u));
       }
@@ -491,9 +555,10 @@ async function executeDeterministicServerSeed(
     } catch {
       // Cross-project container ADC fallback: execute idempotent deterministic batch on serverClientDb
       await ensureServerClientAuth();
-      const [existingSnap, existingEmbSnap] = await Promise.all([
+      const [existingSnap, existingEmbSnap, existingUsersSnap] = await Promise.all([
         getDocs(collection(serverClientDb, 'items')),
         getDocs(collection(serverClientDb, 'image_embeddings')),
+        getDocs(collection(serverClientDb, 'users')),
       ]);
 
       const allRealEmbeddingsValid =
@@ -508,13 +573,24 @@ async function executeDeterministicServerSeed(
           );
         });
 
-      const hasRound12ScenePhotosAndSingletons =
+      const existingUserDocsById = new Map(existingUsersSnap.docs.map((d) => [d.id, d.data()]));
+      const usersRosterMigrated =
+        expectedSeedUserUids.every((uid) => existingUserDocsById.has(uid)) &&
+        existingUserDocsById.get('admin_shx614519')?.displayName === '苏老师' &&
+        existingUserDocsById.get('student_he')?.studentId === '2024900330' &&
+        existingUserDocsById.get('student_yang')?.studentId === '2024900348' &&
+        existingUserDocsById.get('student_yang')?.email === 'zhuxun6072@gmail.com' &&
+        existingUserDocsById.get('student_liu')?.studentId === '2024900341' &&
+        existingUserDocsById.get('student_liu')?.email === '3088104142@qq.com' &&
+        LEGACY_RETIRED_USER_UIDS.every((uid) => !existingUserDocsById.has(uid));
+
+      const hasLatestScenePhotosAndOwners =
         existingSnap.size === SEED_ITEMS.length &&
         existingSnap.docs.some(
           (d) =>
             d.id === 'demo_found_01' &&
             String(d.data()?.imageUrl || '').includes('found_angle_') &&
-            d.data()?.ownerUid === 'student_wang'
+            d.data()?.ownerUid === 'student_liu'
         ) &&
         existingSnap.docs.some(
           (d) =>
@@ -524,7 +600,12 @@ async function executeDeterministicServerSeed(
         existingSnap.docs.some((d) => d.id === 'demo_lost_07') &&
         existingSnap.docs.some((d) => d.id === 'demo_found_08');
 
-      if (mode === 'if_empty' && hasRound12ScenePhotosAndSingletons && allRealEmbeddingsValid) {
+      if (
+        mode === 'if_empty' &&
+        hasLatestScenePhotosAndOwners &&
+        allRealEmbeddingsValid &&
+        usersRosterMigrated
+      ) {
         const cleanupBatch = writeBatch(serverClientDb);
         for (const d of existingSnap.docs) {
           if (String(d.data()?.title || '').includes('红色雨伞')) {
@@ -576,6 +657,11 @@ async function executeDeterministicServerSeed(
       }
 
       const batch = writeBatch(serverClientDb);
+      for (const retiredUid of LEGACY_RETIRED_USER_UIDS) {
+        if (existingUserDocsById.has(retiredUid)) {
+          batch.delete(doc(serverClientDb, 'users', retiredUid));
+        }
+      }
       for (const u of SEED_USERS) {
         batch.set(doc(serverClientDb, 'users', u.uid), stripUndefined(u));
       }
@@ -662,9 +748,9 @@ async function verifyAuthHeader(req: express.Request): Promise<{
   }
   const demoRole = String(req.headers['x-campus-role'] || 'student');
   const demoEmail =
-    demoRole === 'admin' ? ADMIN_WHITELIST_EMAIL : 'litongxue@campus.edu.cn';
+    demoRole === 'admin' ? ADMIN_WHITELIST_EMAIL : 'shx20200120@gmail.com';
   return {
-    uid: demoRole === 'admin' ? 'admin_shx614519' : 'demo_student_li',
+    uid: demoRole === 'admin' ? 'admin_shx614519' : 'student_he',
     email: demoEmail,
     isAdmin: demoRole === 'admin',
     verifiedByAdminSdk: false,
@@ -791,6 +877,53 @@ async function startServer() {
     });
   });
 
+  // 1e. SMS Verification Code Status & OTP Endpoints (honest unconfigured status when SMS gateway secrets absent)
+  app.get('/api/auth/sms-status', (_req, res) => {
+    const sms = getSmsConfiguration();
+    return res.json({
+      ok: true,
+      configured: sms.configured,
+      message: sms.configured ? '' : '手机短信验证码暂未开通（短信服务未配置）',
+    });
+  });
+
+  app.post('/api/auth/sms-code', async (req, res) => {
+    const { phone = '' } = req.body || {};
+    const result = await sendSmsVerificationCode(String(phone));
+    if (!result.ok) {
+      return res.status(result.status).json({
+        ok: false,
+        configured: result.code !== 'SMS_NOT_CONFIGURED',
+        code: result.code,
+        error: result.error,
+      });
+    }
+    return res.json({
+      ok: true,
+      configured: true,
+      message: result.message,
+      expiresInSeconds: result.expiresInSeconds,
+    });
+  });
+
+  app.post('/api/auth/sms-login', async (req, res) => {
+    const { phone = '', code = '' } = req.body || {};
+    const result = verifySmsCodeLogin(String(phone), String(code));
+    if (!result.ok) {
+      return res.status(result.status).json({
+        ok: false,
+        code: result.code,
+        error: result.error,
+        attemptsRemaining: result.attemptsRemaining,
+      });
+    }
+    const liveProfile = await resolveLivePresetUser(result.user);
+    return res.json({
+      ok: true,
+      user: liveProfile,
+    });
+  });
+
   // 2. Step 2: Idempotent Server-Side 12-Item Deterministic Seed & Reset Endpoint
   app.post('/api/seed', async (req, res) => {
     try {
@@ -843,7 +976,28 @@ async function startServer() {
     };
   }
 
-  // 3. P0-1 Asynchronous Vision Recognition & Category Mapping Endpoint (Strictly using GEMINI_MODEL = 'gemini-4-carbon')
+  // Convert Gemini native spatial box_2d [ymin, xmin, ymax, xmax] (0..1000) to app bbox [x1, y1, x2, y2]
+  function normalizeGeminiBox2dToBbox(rawBox: unknown): [number, number, number, number] {
+    if (!Array.isArray(rawBox) || rawBox.length !== 4) {
+      return [0, 0, 0, 0];
+    }
+    const nums = rawBox.map((n) => Number(n));
+    if (nums.some((n) => !Number.isFinite(n))) {
+      return [0, 0, 0, 0];
+    }
+    const [ymin, xmin, ymax, xmax] = nums;
+    const clamp = (v: number) => Math.max(0, Math.min(1000, Math.round(v)));
+    const x1 = clamp(Math.min(xmin, xmax));
+    const y1 = clamp(Math.min(ymin, ymax));
+    const x2 = clamp(Math.max(xmin, xmax));
+    const y2 = clamp(Math.max(ymin, ymax));
+    if (x2 - x1 < 4 || y2 - y1 < 4) {
+      return [0, 0, 0, 0];
+    }
+    return [x1, y1, x2, y2];
+  }
+
+  // 3. P0-1 Cloud Zero-Shot Visual Object Detection & Category Mapping (GEMINI_MODEL = 'gemini-4-hydrogen')
   app.post('/api/tasks/recognize', async (req, res) => {
     const t0 = performance.now();
     const {
@@ -869,15 +1023,20 @@ async function startServer() {
 
     const authContext = await verifyAuthHeader(req);
     let rawModelClass = 'unknown';
+    let primaryLabelZh = '';
     let confidence = 0.0;
     let bbox: [number, number, number, number] = [0, 0, 0, 0];
     let color = '';
     let brand = '';
+    let suggestedTitle = '';
+    let visualDescription = '';
     let keywords: string[] = [];
+    let detectedObjects: DetectedObjectBox[] = [];
     let recognitionSource: 'model' | 'fallback' = 'model';
     let isFallback = false;
     let fallbackReason: string | undefined;
     let resolvedImageBuffer: Buffer | null = null;
+    let hasVisualInput = false;
 
     try {
       const parts: any[] = [];
@@ -887,6 +1046,7 @@ async function startServer() {
       ) {
         const resolved = await resolveImageBytes({ base64Image, mimeType, imageUrl });
         resolvedImageBuffer = Buffer.from(resolved.base64Data, 'base64');
+        hasVisualInput = true;
         parts.push({
           inlineData: {
             mimeType: resolved.mimeType,
@@ -901,64 +1061,144 @@ async function startServer() {
 
       parts.push({
         text:
-          `You are a campus lost-and-found vision detection and attribute extraction engine.\n` +
-          `Analyze the item photo (if provided) and text description:\n` +
-          `Title: ${title}\nDescription: ${description}\n` +
-          `Return a JSON object with:\n` +
-          `- rawModelClass: fine-grained object class name in English lowercase (e.g., "laptop", "cell phone", "earbuds", "campus_card", "bank_card", "thermos", "umbrella", "tote_bag", "backpack", "book", "paper_notebook", "keychain", "glasses", "watch", "basketball", or "unknown" if unrecognizable).\n` +
-          `- confidence: number between 0.0 and 1.0 (to 3 decimal places) representing detection confidence for this specific image.\n` +
-          `- bbox: array of 4 integers [x1, y1, x2, y2] in 0..1000 normalized coordinates tightly bounding the main object in this specific photo.\n` +
-          `- color: primary color in Chinese (e.g., "银色", "黑色", "白色", "蓝色", "绿色", "红色", "黄色").\n` +
-          `- brand: detected or inferred brand name (e.g., "Apple", "Huawei", "Xiaomi", or "").\n` +
-          `- keywords: up to 6 concise Chinese feature keywords.`,
+          `You are a campus lost-and-found zero-shot visual object detection and attribute extraction engine.\n` +
+          `Detect the primary lost/found object and any secondary notable items in the image (if an image is provided), combined with the user's text context:\n` +
+          `Title: ${title}\nDescription: ${description}\n\n` +
+          `Return strictly valid JSON with:\n` +
+          `- rawModelClass: fine-grained English lowercase class for the primary item (e.g., "laptop", "cell phone", "earbuds", "campus_card", "bank_card", "thermos", "umbrella", "tote_bag", "backpack", "book", "paper_notebook", "keychain", "glasses", "watch", "basketball", "charger", "power_bank", or "unknown").\n` +
+          `- labelZh: concise Chinese name of the primary detected object (e.g., "白色无线耳机充电盒", "银色笔记本电脑", "蓝色挂绳校园卡").\n` +
+          `- confidence: float in [0.0, 1.0] (3 decimals) for the primary object detection.\n` +
+          `- box_2d: 4 integers [ymin, xmin, ymax, xmax] normalized to 0..1000 tightly enclosing the primary object in the image (return [0, 0, 0, 0] only if no image was provided).\n` +
+          `- color: primary color in Chinese (e.g., "银色", "黑色", "白色", "蓝色", "绿色", "红色", "黄色", "粉色").\n` +
+          `- brand: detected or visible brand name (e.g., "Apple", "Huawei", "Xiaomi", "Thermos", or "").\n` +
+          `- suggestedTitle: concise Chinese lost/found item title within 18 characters.\n` +
+          `- visualDescription: objective 1-sentence Chinese visual description of distinguishing features (stickers, case, strap, scratches, material) within 80 characters.\n` +
+          `- keywords: up to 6 concise Chinese feature keywords.\n` +
+          `- detectedObjects: array (max 5 items) of all clearly visible lost/found candidate objects in the photo, sorted by relevance, each with { labelZh, rawModelClass, confidence, box_2d: [ymin, xmin, ymax, xmax], color, brand }.`,
       });
 
       const response = await ai.models.generateContent({
         model: GEMINI_MODEL,
         contents: { parts },
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
               rawModelClass: { type: Type.STRING },
+              labelZh: { type: Type.STRING },
               confidence: { type: Type.NUMBER },
-              bbox: {
+              box_2d: {
                 type: Type.ARRAY,
                 items: { type: Type.INTEGER },
               },
               color: { type: Type.STRING },
               brand: { type: Type.STRING },
+              suggestedTitle: { type: Type.STRING },
+              visualDescription: { type: Type.STRING },
               keywords: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
               },
+              detectedObjects: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    labelZh: { type: Type.STRING },
+                    rawModelClass: { type: Type.STRING },
+                    confidence: { type: Type.NUMBER },
+                    box_2d: {
+                      type: Type.ARRAY,
+                      items: { type: Type.INTEGER },
+                    },
+                    color: { type: Type.STRING },
+                    brand: { type: Type.STRING },
+                  },
+                  required: ['labelZh', 'rawModelClass', 'confidence', 'box_2d'],
+                },
+              },
             },
-            required: ['rawModelClass', 'confidence', 'bbox', 'color', 'brand', 'keywords'],
+            required: [
+              'rawModelClass',
+              'labelZh',
+              'confidence',
+              'box_2d',
+              'color',
+              'brand',
+              'suggestedTitle',
+              'visualDescription',
+              'keywords',
+              'detectedObjects',
+            ],
           },
         },
       });
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
-      if (
-        !parsed.rawModelClass ||
-        typeof parsed.confidence !== 'number' ||
-        !Array.isArray(parsed.bbox) ||
-        parsed.bbox.length !== 4
-      ) {
-        throw new Error('模型返回 JSON 缺少必需字段 (rawModelClass / confidence / bbox)');
+      if (!parsed.rawModelClass || typeof parsed.confidence !== 'number') {
+        throw new Error('模型返回 JSON 缺少必需字段 (rawModelClass / confidence)');
       }
-      rawModelClass = String(parsed.rawModelClass);
-      confidence = Number(parsed.confidence);
-      bbox = [
-        Number(parsed.bbox[0]),
-        Number(parsed.bbox[1]),
-        Number(parsed.bbox[2]),
-        Number(parsed.bbox[3]),
-      ];
-      color = parsed.color || '';
-      brand = parsed.brand || '';
-      keywords = Array.isArray(parsed.keywords) ? parsed.keywords : [];
+
+      rawModelClass = String(parsed.rawModelClass).trim().toLowerCase();
+      primaryLabelZh = String(parsed.labelZh || '').trim();
+      confidence = Math.max(0, Math.min(1, Number(parsed.confidence)));
+      bbox = hasVisualInput ? normalizeGeminiBox2dToBbox(parsed.box_2d) : [0, 0, 0, 0];
+      color = String(parsed.color || '').trim();
+      brand = String(parsed.brand || '').trim();
+      suggestedTitle = String(parsed.suggestedTitle || primaryLabelZh || '').trim().slice(0, 40);
+      visualDescription = String(parsed.visualDescription || '').trim().slice(0, 480);
+      keywords = Array.isArray(parsed.keywords)
+        ? parsed.keywords.map((k: unknown) => String(k).trim()).filter(Boolean).slice(0, 6)
+        : [];
+
+      if (hasVisualInput && Array.isArray(parsed.detectedObjects)) {
+        detectedObjects = parsed.detectedObjects
+          .slice(0, 5)
+          .map((obj: any): DetectedObjectBox | null => {
+            const objBbox = normalizeGeminiBox2dToBbox(obj?.box_2d);
+            if (objBbox[2] <= objBbox[0] || objBbox[3] <= objBbox[1]) return null;
+            const objRaw = String(obj?.rawModelClass || rawModelClass || 'unknown')
+              .trim()
+              .toLowerCase();
+            const objConf = Math.max(
+              0,
+              Math.min(1, Number(typeof obj?.confidence === 'number' ? obj.confidence : confidence))
+            );
+            return {
+              label: String(obj?.labelZh || primaryLabelZh || objRaw).trim().slice(0, 32),
+              rawModelClass: objRaw,
+              campusCategory: mapRawClassToCampusCategory(objRaw, objConf, 0.45),
+              confidence: Number(objConf.toFixed(3)),
+              bbox: objBbox,
+              color: obj?.color ? String(obj.color).trim().slice(0, 24) : undefined,
+              brand: obj?.brand ? String(obj.brand).trim().slice(0, 32) : undefined,
+            };
+          })
+          .filter((x: DetectedObjectBox | null): x is DetectedObjectBox => Boolean(x));
+      }
+
+      if (hasVisualInput && detectedObjects.length === 0 && bbox[2] > bbox[0] && bbox[3] > bbox[1]) {
+        detectedObjects = [
+          {
+            label: primaryLabelZh || suggestedTitle || rawModelClass,
+            rawModelClass,
+            campusCategory: mapRawClassToCampusCategory(rawModelClass, confidence, 0.45),
+            confidence: Number(confidence.toFixed(3)),
+            bbox,
+            color: color || undefined,
+            brand: brand || undefined,
+          },
+        ];
+      } else if (
+        hasVisualInput &&
+        (bbox[2] <= bbox[0] || bbox[3] <= bbox[1]) &&
+        detectedObjects.length > 0
+      ) {
+        bbox = detectedObjects[0].bbox;
+      }
+
       recognitionSource = 'model';
       isFallback = false;
     } catch (aiErr: any) {
@@ -967,7 +1207,7 @@ async function startServer() {
       const errText = aiErr instanceof Error ? aiErr.message : String(aiErr);
       if (errText.includes('429') || errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota')) {
         fallbackReason =
-          `Fallback 降级原因: ${GEMINI_MODEL} API 返回 HTTP 429 RESOURCE_EXHAUSTED (配额受限 limit=0)；当前类别/置信度/BBox 由图像字节分析与语义映射降级生成，非模型直接输出`;
+          `Fallback 降级原因: ${GEMINI_MODEL} API 返回 HTTP 429 RESOURCE_EXHAUSTED (配额受限)；当前类别/置信度/BBox 由图像字节分析与语义映射降级生成，非模型直接输出`;
       } else {
         fallbackReason = `Fallback 降级原因: ${GEMINI_MODEL} 调用失败 (${errText.slice(0, 120)})；当前结果由图像字节分析与语义映射降级生成，非模型直接输出`;
       }
@@ -990,6 +1230,21 @@ async function startServer() {
       color = extractColors(combinedText)[0] || '未知';
       brand = extractBrands(combinedText)[0] || '';
       keywords = extractSemanticTokens({ title, description, color, brand }).slice(0, 6);
+      suggestedTitle = title ? String(title).trim().slice(0, 40) : '';
+      visualDescription = '';
+      if (hasVisualInput && bbox[2] > bbox[0] && bbox[3] > bbox[1]) {
+        detectedObjects = [
+          {
+            label: title ? String(title).trim().slice(0, 20) : '疑似物品主体',
+            rawModelClass,
+            campusCategory: mapRawClassToCampusCategory(rawModelClass, confidence, 0.45),
+            confidence: Number(confidence.toFixed(3)),
+            bbox,
+            color: color !== '未知' ? color : undefined,
+            brand: brand || undefined,
+          },
+        ];
+      }
     }
 
     const mappedCampusCategory = mapRawClassToCampusCategory(rawModelClass, confidence, 0.45);
@@ -1006,11 +1261,15 @@ async function startServer() {
       isFallback,
       fallbackReason,
       rawModelClass,
+      labelZh: primaryLabelZh || suggestedTitle || rawModelClass,
       mappedCampusCategory,
       confidence: Number(confidence.toFixed(3)),
       bbox,
+      detectedObjects,
       color,
       brand,
+      suggestedTitle,
+      visualDescription,
       keywords,
       latencyMs,
       verifiedByAdminSdk: authContext.verifiedByAdminSdk,
@@ -1072,7 +1331,7 @@ async function startServer() {
     }
   });
 
-  // 5. Explainable AI Match Reasoning Endpoint (Strictly using GEMINI_MODEL = 'gemini-4-carbon')
+  // 5. Explainable AI Match Reasoning Endpoint (Strictly using GEMINI_MODEL = 'gemini-4-hydrogen')
   app.post('/api/matches/explain', async (req, res) => {
     const { lostItem, foundItem, matchRecord } = req.body || {};
     if (!lostItem || !foundItem) {
@@ -1096,6 +1355,9 @@ async function startServer() {
           `【失物】：${lostItem.title} | 类别:${lostItem.campusCategory} | 颜色:${lostItem.color} | 地点:${lostItem.location} | 时间:${lostItem.eventTime} | 描述:${lostItem.description}\n` +
           `【拾物】：${foundItem.title} | 类别:${foundItem.campusCategory} | 颜色:${foundItem.color} | 地点:${foundItem.location} | 时间:${foundItem.eventTime} | 描述:${foundItem.description}\n` +
           `【系统量化得分】：总分 ${matchRecord?.totalScore}，规则分 ${matchRecord?.ruleScore7D}，图像相似度 ${matchRecord?.imageSimilarity}%，冲突原因：${(matchRecord?.conflictReasons || []).join('；') || '无'}`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
       });
 
       return res.json({
@@ -1120,6 +1382,103 @@ async function startServer() {
       : 'dataset';
     const report = runDatasetEvaluation(validKey, config);
     return res.json(report);
+  });
+
+  // 7. Hybrid RAG + Tool-Calling AI Assistant Endpoints
+  app.get('/api/agent/status', (_req, res) => {
+    return res.json(getAgentStatusPayload());
+  });
+
+  app.get('/api/rag/documents', (_req, res) => {
+    const docs = campusRagService.listDocuments();
+    return res.json({
+      ok: true,
+      count: docs.length,
+      documents: docs,
+    });
+  });
+
+  app.post('/api/rag/query', async (req, res) => {
+    const body = req.body || {};
+    const query = typeof body.query === 'string' ? body.query.trim().slice(0, 500) : '';
+    if (!query) {
+      return res.status(400).json({ error: '缺少检索查询内容 query' });
+    }
+    const rawTopK = Number(body.topK ?? body.top_k ?? 3);
+    const topK = Number.isFinite(rawTopK) ? Math.max(1, Math.min(6, Math.floor(rawTopK))) : 3;
+    const includeVisual = body.includeVisual !== false && body.include_visual !== false;
+    const itemType: 'lost' | 'found' | 'all' =
+      body.itemType === 'lost' || body.itemType === 'found' ? body.itemType : 'all';
+
+    const t0 = performance.now();
+    try {
+      const knowledgeHits = campusRagService.retrieveKnowledge(query, topK);
+      let visualHits: Array<Record<string, unknown>> = [];
+
+      if (includeVisual) {
+        const snapshot = await loadLiveCampusSnapshot();
+        const rawVisual = await campusRagService.crossModalTextToImageSearch({
+          ai,
+          items: snapshot.items,
+          embeddings: snapshot.embeddings,
+          query,
+          topK,
+          itemType,
+        });
+        visualHits = rawVisual.map((v) => ({
+          itemId: v.item.id,
+          type: v.item.type,
+          title: v.item.title,
+          campusCategory: v.item.campusCategory,
+          location: v.item.location,
+          imageUrl: v.item.imageUrl,
+          visualSimilarity: v.visualSimilarity,
+          rawCosine: v.rawCosine,
+          retrievalMethod: v.retrievalMethod,
+        }));
+      }
+
+      return res.json({
+        ok: true,
+        query,
+        knowledgeHits,
+        visualHits,
+        ragStatus: campusRagService.getStatus(),
+        latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+      });
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error('[/api/rag/query] Error:', errMsg);
+      return res.status(502).json({ error: `RAG 检索失败: ${errMsg}` });
+    }
+  });
+
+  app.post('/api/agent/chat', async (req, res) => {
+    const body = req.body || {};
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (messages.length === 0 || messages.length > 20) {
+      return res.status(400).json({ error: 'messages 参数无效（需包含 1 至 20 条对话消息）' });
+    }
+    const currentUser =
+      body.currentUser && typeof body.currentUser === 'object' ? body.currentUser : {};
+
+    try {
+      const snapshot = await loadLiveCampusSnapshot();
+      const result = await runCampusAgentChat({
+        ai,
+        messages,
+        currentUser,
+        snapshot,
+      });
+      return res.json({ ok: true, ...result });
+    } catch (err: unknown) {
+      if (err instanceof AgentServiceError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error('[/api/agent/chat] Unexpected error:', errMsg);
+      return res.status(502).json({ error: `AI 助手服务异常: ${errMsg}` });
+    }
   });
 
   // Serve public directory (including /images/item_*.jpg) in both dev and deployed Cloud Run production builds
@@ -1166,7 +1525,7 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[Campus Lost & Found Server] Listening on http://0.0.0.0:${PORT} (Model: ${GEMINI_MODEL})`);
   });

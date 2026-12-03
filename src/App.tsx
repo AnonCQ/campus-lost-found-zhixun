@@ -20,6 +20,9 @@ import {
   AlertCircle,
   Send,
   ShieldCheck,
+  Bot,
+  Lock,
+  FilePlus2,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
@@ -38,7 +41,7 @@ import {
   UserProfile,
 } from './types/models';
 import { SEED_USERS } from './data/seedData';
-import { auth, ensureAnonymousOrActiveSession } from './lib/firebase';
+import { auth, ensureAnonymousOrActiveSession, signOutFirebase } from './lib/firebase';
 import {
   createClaimRequest,
   fetchAllDataBundle,
@@ -51,6 +54,7 @@ import { AuthModal } from './components/AuthModal';
 import { MessagesCenterView } from './components/MessagesCenterView';
 import { SmartMatchWizardView } from './components/SmartMatchWizardView';
 import { ProfileCenterView } from './components/ProfileCenterView';
+import { AiAgentDrawer, type AgentPublishDraft } from './components/AiAgentDrawer';
 import {
   ActiveThreadTarget,
   cleanDisplayName,
@@ -95,18 +99,33 @@ type FilterDropdownKey = 'sort' | 'bounty' | 'location' | 'category' | 'time' | 
 export default function App() {
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
   const [previousTab, setPreviousTab] = useState<BottomTab>('home');
-  const [isPillMoving, setIsPillMoving] = useState(false);
   const [isDraggingPill, setIsDraggingPill] = useState(false);
-  const [dragProgress, setDragProgress] = useState<number | null>(null);
   const navDockRef = useRef<HTMLElement | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+  const lensOverlayRef = useRef<HTMLDivElement | null>(null);
+  const lensTrackRef = useRef<HTMLDivElement | null>(null);
   const dragStartXRef = useRef<number | null>(null);
-  const moveTimerRef = useRef<number | null>(null);
+  const isDraggingRef = useRef<boolean>(false);
+  const suppressClickUntilRef = useRef<number>(0);
+  const lastDragSampleRef = useRef<{ progress: number; timeMs: number } | null>(null);
+  const springRafRef = useRef<number | null>(null);
+  const springStateRef = useRef({
+    x: 0,
+    vx: 0,
+    targetX: 0,
+    scaleX: 1,
+    vScaleX: 0,
+    scaleY: 1,
+    vScaleY: 0,
+    lens: 0,
+    vLens: 0,
+    lastTimeMs: 0,
+  });
   const [isDarkMode, setIsDarkMode] = useState(false);
 
-  const [currentUser, setCurrentUser] = useState<UserProfile>({
-    ...SEED_USERS[1],
-    isDemoRole: true,
-  });
+  // Starts unauthenticated (guest browsing mode) until user completes real sign-in
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const isAuthenticated = currentUser !== null;
 
   // Firestore state
   const [users, setUsers] = useState<UserProfile[]>(SEED_USERS);
@@ -121,8 +140,10 @@ export default function App() {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [loadingData, setLoadingData] = useState<boolean>(true);
 
-  // Modals & Cross-Tab Routing State (Show quick-login sheet first on app launch)
+  // Modals & Cross-Tab Routing State (Show account-picker login sheet first on app launch)
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(true);
+  const [isAiAgentOpen, setIsAiAgentOpen] = useState(false);
+  const [pendingAgentDraft, setPendingAgentDraft] = useState<AgentPublishDraft | null>(null);
   const [selectedThread, setSelectedThread] = useState<ActiveThreadTarget | null>(null);
   const [viewingUserProfile, setViewingUserProfile] = useState<UserProfile | null>(null);
 
@@ -151,26 +172,127 @@ export default function App() {
     document.documentElement.classList.toggle('dark', isDarkMode);
   }, [isDarkMode]);
 
-  const triggerPillLensMotion = useCallback((durationMs = 480) => {
-    setIsPillMoving(true);
-    if (moveTimerRef.current) {
-      window.clearTimeout(moveTimerRef.current);
+  // Continuous 60/120fps spring physics engine for the liquid-glass dock capsule
+  const applySpringDom = useCallback(() => {
+    const s = springStateRef.current;
+    const clampedLens = Math.max(0, Math.min(1, s.lens));
+    const transformStr = `translate3d(${s.x * 100}%, 0, 0) scale(${s.scaleX.toFixed(
+      4
+    )}, ${s.scaleY.toFixed(4)})`;
+
+    const pillEl = pillRef.current;
+    if (pillEl) {
+      pillEl.style.transform = transformStr;
+      const shadowAlpha = (0.12 + clampedLens * 0.14).toFixed(3);
+      const blurPx = (14 + clampedLens * 18).toFixed(1);
+      const offsetY = (5 + clampedLens * 9).toFixed(1);
+      pillEl.style.boxShadow = `0 ${offsetY}px ${blurPx}px rgba(15, 23, 42, ${shadowAlpha}), inset 0 2px 3px rgba(255, 255, 255, 0.98), inset 0 -2px 3px rgba(234, 179, 8, 0.14)`;
     }
-    moveTimerRef.current = window.setTimeout(() => {
-      setIsPillMoving(false);
-    }, durationMs);
+    const overlayEl = lensOverlayRef.current;
+    if (overlayEl) {
+      overlayEl.style.transform = transformStr;
+      overlayEl.style.opacity = clampedLens < 0.008 ? '0' : clampedLens.toFixed(3);
+    }
+    const trackEl = lensTrackRef.current;
+    if (trackEl) {
+      trackEl.style.transform = `translate3d(${-s.x * 25}%, 0, 0)`;
+    }
   }, []);
 
-  // Trigger liquid glass morphing animation on tab switch
+  const ensureSpringRunning = useCallback(() => {
+    if (springRafRef.current !== null) return;
+    springStateRef.current.lastTimeMs = performance.now();
+
+    const step = (nowMs: number) => {
+      const s = springStateRef.current;
+      const dt = Math.min(0.032, Math.max(0.004, (nowMs - s.lastTimeMs) / 1000));
+      s.lastTimeMs = nowMs;
+
+      const dragging = isDraggingRef.current;
+
+      // 1. Horizontal position spring (snappy tracking while dragging, fluid critically-damped glide on release)
+      const posK = dragging ? 620 : 280;
+      const posD = dragging ? 46 : 30;
+      const ax = (s.targetX - s.x) * posK - s.vx * posD;
+      s.vx += ax * dt;
+      s.x += s.vx * dt;
+
+      // 2. Organic liquid surface-tension squash & stretch coupled directly to drag state & velocity
+      const speed = Math.abs(s.vx);
+      const speedStretchX = Math.min(0.12, speed * 0.015);
+      const speedLiftY = Math.min(0.10, speed * 0.012);
+      const targetScaleX = dragging ? 1.10 + speedStretchX * 0.45 : 1.0 + speedStretchX;
+      const targetScaleY = dragging
+        ? 1.17 - Math.min(0.04, speed * 0.005)
+        : 1.0 + speedLiftY * 0.7;
+      const targetLens = dragging ? 1.0 : Math.min(0.88, speed * 0.15);
+
+      // Smoothly spring scale & optical lens opacity back to 1.0 / 0.0 immediately upon release (zero pause, zero pop)
+      const scaleK = dragging ? 340 : 220;
+      const scaleD = dragging ? 30 : 26;
+      s.vScaleX += ((targetScaleX - s.scaleX) * scaleK - s.vScaleX * scaleD) * dt;
+      s.scaleX += s.vScaleX * dt;
+
+      s.vScaleY += ((targetScaleY - s.scaleY) * scaleK - s.vScaleY * scaleD) * dt;
+      s.scaleY += s.vScaleY * dt;
+
+      const lensK = dragging ? 300 : 190;
+      const lensD = dragging ? 28 : 25;
+      s.vLens += ((targetLens - s.lens) * lensK - s.vLens * lensD) * dt;
+      s.lens += s.vLens * dt;
+
+      applySpringDom();
+
+      const settled =
+        !dragging &&
+        Math.abs(s.targetX - s.x) < 0.0008 &&
+        Math.abs(s.vx) < 0.002 &&
+        Math.abs(1 - s.scaleX) < 0.001 &&
+        Math.abs(1 - s.scaleY) < 0.001 &&
+        Math.abs(s.lens) < 0.005;
+
+      if (settled) {
+        s.x = s.targetX;
+        s.vx = 0;
+        s.scaleX = 1;
+        s.vScaleX = 0;
+        s.scaleY = 1;
+        s.vScaleY = 0;
+        s.lens = 0;
+        s.vLens = 0;
+        applySpringDom();
+        springRafRef.current = null;
+        return;
+      }
+
+      springRafRef.current = window.requestAnimationFrame(step);
+    };
+
+    springRafRef.current = window.requestAnimationFrame(step);
+  }, [applySpringDom]);
+
+  useEffect(() => {
+    applySpringDom();
+    return () => {
+      if (springRafRef.current !== null) {
+        window.cancelAnimationFrame(springRafRef.current);
+        springRafRef.current = null;
+      }
+    };
+  }, [applySpringDom]);
+
+  // Trigger fluid spring transition on tab switch
   const handleSelectTab = useCallback(
     (nextTab: BottomTab) => {
+      const nextIdx = Math.max(0, TAB_ORDER.indexOf(nextTab));
       if (nextTab !== activeTab) {
         setPreviousTab(activeTab);
         setActiveTab(nextTab);
       }
-      triggerPillLensMotion(480);
+      springStateRef.current.targetX = nextIdx;
+      ensureSpringRunning();
     },
-    [activeTab, triggerPillLensMotion]
+    [activeTab, ensureSpringRunning]
   );
 
   const computeProgressFromClientX = useCallback((clientX: number): number => {
@@ -186,13 +308,18 @@ export default function App() {
 
   const handleDockPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     dragStartXRef.current = e.clientX;
+    lastDragSampleRef.current = {
+      progress: computeProgressFromClientX(e.clientX),
+      timeMs: performance.now(),
+    };
   };
 
   const handleDockPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (dragStartXRef.current === null) return;
     const deltaX = Math.abs(e.clientX - dragStartXRef.current);
-    if (deltaX > 6 || isDraggingPill) {
-      if (!isDraggingPill) {
+    if (deltaX > 5 || isDraggingRef.current) {
+      if (!isDraggingRef.current) {
+        isDraggingRef.current = true;
         setIsDraggingPill(true);
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -200,7 +327,19 @@ export default function App() {
           // ignore if pointer capture is unsupported
         }
       }
-      setDragProgress(computeProgressFromClientX(e.clientX));
+      const nextProgress = computeProgressFromClientX(e.clientX);
+      const nowMs = performance.now();
+      const prevSample = lastDragSampleRef.current;
+      if (prevSample && nowMs > prevSample.timeMs) {
+        const dtSec = Math.max(0.008, (nowMs - prevSample.timeMs) / 1000);
+        const instVel = (nextProgress - prevSample.progress) / dtSec;
+        // Blend release velocity for smooth momentum carry-over
+        springStateRef.current.vx =
+          springStateRef.current.vx * 0.45 + Math.max(-14, Math.min(14, instVel)) * 0.55;
+      }
+      lastDragSampleRef.current = { progress: nextProgress, timeMs: nowMs };
+      springStateRef.current.targetX = nextProgress;
+      ensureSpringRunning();
     }
   };
 
@@ -213,23 +352,34 @@ export default function App() {
     } catch {
       // ignore
     }
-    if (isDraggingPill && dragProgress !== null) {
-      const snappedIdx = Math.max(0, Math.min(3, Math.round(dragProgress)));
-      const targetTab = TAB_ORDER[snappedIdx];
+    if (isDraggingRef.current) {
+      isDraggingRef.current = false;
       setIsDraggingPill(false);
-      setDragProgress(null);
-      handleSelectTab(targetTab);
+      suppressClickUntilRef.current = performance.now() + 180;
+      // Predictive snap using gentle momentum projection so flicks feel effortless
+      const s = springStateRef.current;
+      const projected = s.targetX + s.vx * 0.04;
+      const snappedIdx = Math.max(0, Math.min(3, Math.round(projected)));
+      const targetTab = TAB_ORDER[snappedIdx];
+      s.targetX = snappedIdx;
+      if (targetTab !== activeTab) {
+        setPreviousTab(activeTab);
+        setActiveTab(targetTab);
+      }
+      ensureSpringRunning();
     }
     dragStartXRef.current = null;
+    lastDragSampleRef.current = null;
   };
 
-  // Open item detail and record browsing history in Firestore
+  // Open item detail and record browsing history in Firestore (only when logged in)
   const handleOpenItemDetail = useCallback(
     (item: LostFoundItem) => {
       setDetailItem(item);
       setClaimSuccessMsg(null);
       setClaimErrorMsg(null);
       setCurrentUser((prev) => {
+        if (!prev) return null;
         const prevIds = Array.isArray(prev.browsedItemIds)
           ? prev.browsedItemIds
           : ['demo_found_01', 'demo_found_02', 'demo_lost_03', 'demo_found_04'];
@@ -245,6 +395,7 @@ export default function App() {
   const handleToggleDarkMode = useCallback((nextDark: boolean) => {
     setIsDarkMode(nextDark);
     setCurrentUser((prev) => {
+      if (!prev) return null;
       const updated = { ...prev, darkMode: nextDark };
       updateUserDarkModePreference(updated, nextDark).catch(() => {});
       return updated;
@@ -258,7 +409,22 @@ export default function App() {
     setClaimSuccessMsg(null);
     setClaimErrorMsg(null);
     setClaimAnswerInput('');
+    if (typeof nextUser.darkMode === 'boolean') {
+      setIsDarkMode(nextUser.darkMode);
+    }
     setCurrentUser(nextUser);
+    setIsAuthModalOpen(false);
+  }, []);
+
+  const handleUpdateCurrentUser = useCallback((updated: UserProfile) => {
+    setCurrentUser(updated);
+    setUsers((prev) => {
+      const idx = prev.findIndex((u) => u.uid === updated.uid);
+      if (idx === -1) return [...prev, updated];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...updated };
+      return next;
+    });
   }, []);
 
   const handleLogout = useCallback(() => {
@@ -268,17 +434,21 @@ export default function App() {
     setClaimSuccessMsg(null);
     setClaimErrorMsg(null);
     setClaimAnswerInput('');
+    setPendingAgentDraft(null);
+    setCurrentUser(null);
+    signOutFirebase().catch(() => {});
     setIsAuthModalOpen(true);
   }, []);
 
   // Account-switch hygiene: immediately clear any open thread or drawer belonging to a previous user
   useEffect(() => {
+    const activeUid = currentUser?.uid || null;
     setSelectedThread((prev) =>
-      prev && prev.viewerUid !== currentUser.uid ? null : prev
+      prev && (!activeUid || prev.viewerUid !== activeUid) ? null : prev
     );
     setDetailItem(null);
     setViewingUserProfile(null);
-  }, [currentUser.uid]);
+  }, [currentUser?.uid]);
 
   useEffect(() => {
     ensureAnonymousOrActiveSession().catch(() => {});
@@ -287,7 +457,9 @@ export default function App() {
         setSelectedThread(null);
         setDetailItem(null);
         setViewingUserProfile(null);
-        setCurrentUser(resolveCanonicalAuthProfile(fbUser, usersRef.current, SEED_USERS));
+        const canonical = resolveCanonicalAuthProfile(fbUser, usersRef.current, SEED_USERS);
+        setCurrentUser(canonical);
+        setIsAuthModalOpen(false);
       }
     });
     return () => unsub();
@@ -320,7 +492,7 @@ export default function App() {
           !hasRound12ScenePhotos ||
           !hasPlainWhiteAirpods ||
           !hasCleanQrPayloads ||
-          bundle.users.length < 5)
+          bundle.users.length < SEED_USERS.length)
       ) {
         await resetToDeterministic12DemoData(
           SEED_USERS[0],
@@ -338,6 +510,7 @@ export default function App() {
       setMessages(bundle.messages);
 
       setCurrentUser((prev) => {
+        if (!prev) return null;
         const matchedProfile = bundle.users.find((u) => u.uid === prev.uid);
         if (matchedProfile) {
           if (typeof matchedProfile.darkMode === 'boolean') {
@@ -403,7 +576,7 @@ export default function App() {
       }
     }
 
-    if (currentUser.pushNotifyEnabled === false) {
+    if (!currentUser || currentUser.pushNotifyEnabled === false) {
       return {
         myUnreadMessageCenterCount: 0,
         messagesByItemId: byItem,
@@ -472,14 +645,12 @@ export default function App() {
     activeItems,
     items,
     messages,
-    currentUser.uid,
-    currentUser.email,
-    currentUser.readNotificationIds,
-    currentUser.pushNotifyEnabled,
+    currentUser,
   ]);
 
   // Zero-flash synchronous guard: never pass a selectedThread opened by a previous user
   const effectiveSelectedThread =
+    currentUser &&
     selectedThread &&
     selectedThread.viewerUid === currentUser.uid &&
     selectedThread.counterpartyUid !== currentUser.uid
@@ -561,6 +732,11 @@ export default function App() {
 
   const handleQuickClaimSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!currentUser) {
+      setDetailItem(null);
+      setIsAuthModalOpen(true);
+      return;
+    }
     if (!detailItem || !claimAnswerInput.trim()) return;
     if (detailItem.ownerUid === currentUser.uid) return;
     setSubmittingClaim(true);
@@ -575,11 +751,10 @@ export default function App() {
         actor: currentUser,
       });
       setClaimAnswerInput('');
-      // [P0-2] Never leak the 6-digit handoverCode before admin review approval
       setClaimSuccessMsg(
         detailItem.type === 'lost'
-          ? '归还线索已提交！待管理员初审通过后，可在「我的 → 认领进度与交接码」完成当面核验归还。'
-          : '认领核验已提交！待管理员审核通过后，可在「我的 → 认领进度与交接码」查看专属交接凭证。'
+          ? '已提交归还线索，审核通过后可在「我的 → 认领进度与交接码」查看'
+          : '已提交认领申请，审核通过后可在「我的 → 认领进度与交接码」查看'
       );
       await loadDataFromFirestore(false);
     } catch (err) {
@@ -589,55 +764,13 @@ export default function App() {
     }
   };
 
-  const activeTabIndex = Math.max(0, TAB_ORDER.indexOf(activeTab));
-  const visualPillProgress = dragProgress !== null ? dragProgress : activeTabIndex;
-  const isLensActive = isDraggingPill || isPillMoving;
-
   return (
     <div className="min-h-screen bg-[#E8ECF2] dark:bg-slate-950 text-[#111827] dark:text-slate-100 flex flex-col items-center justify-start sm:py-4 transition-colors">
-      {/* Hidden SVG Filters for Open-Source Liquid Glass & Convex Lens Refraction Effect */}
-      <svg className="hidden" aria-hidden="true">
-        <defs>
-          <filter id="liquid-refraction-filter" x="-25%" y="-25%" width="150%" height="150%">
-            <feTurbulence
-              type="fractalNoise"
-              baseFrequency="0.012 0.035"
-              numOctaves="2"
-              seed="7"
-              result="noise"
-            />
-            <feDisplacementMap
-              in="SourceGraphic"
-              in2="noise"
-              scale="9"
-              xChannelSelector="R"
-              yChannelSelector="G"
-            />
-          </filter>
-          <filter id="liquid-lens-distortion" x="-30%" y="-30%" width="160%" height="160%">
-            <feTurbulence
-              type="turbulence"
-              baseFrequency="0.014 0.042"
-              numOctaves="1"
-              seed="3"
-              result="wave"
-            />
-            <feDisplacementMap
-              in="SourceGraphic"
-              in2="wave"
-              scale="7"
-              xChannelSelector="R"
-              yChannelSelector="G"
-            />
-          </filter>
-        </defs>
-      </svg>
-
       {/* Mobile App Container Shell */}
       <div className="w-full sm:max-w-[450px] min-h-screen sm:min-h-[860px] bg-[#F5F6F8] dark:bg-slate-950 sm:rounded-[38px] sm:shadow-[0_24px_70px_rgba(15,23,42,0.18)] sm:border-[6px] sm:border-slate-900/90 flex flex-col relative overflow-hidden transition-colors">
         {/* Clean Top Navigation Header (Aligned to Top-Left) */}
         {activeTab === 'home' && (
-          <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 px-4 pt-3 pb-2 flex items-center justify-start transition-colors">
+          <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-100 dark:border-slate-800 px-4 pt-3 pb-2 flex items-center justify-between gap-2 transition-colors">
             <div className="flex items-baseline gap-6">
               {[
                 { key: 'lost', label: '失物' },
@@ -663,6 +796,27 @@ export default function App() {
                   </button>
                 );
               })}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isAuthenticated && (
+                <button
+                  type="button"
+                  onClick={() => setIsAuthModalOpen(true)}
+                  data-testid="home-header-login-button"
+                  className="px-3 py-1.5 rounded-full bg-[#FF6B2C] hover:bg-[#E85A1E] text-white text-[11px] font-bold shadow-xs cursor-pointer transition-colors"
+                >
+                  登录
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsAiAgentOpen(true)}
+                data-testid="open-ai-agent-button"
+                className="px-2.5 py-1.5 rounded-full bg-gradient-to-r from-slate-900 to-[#0F2447] dark:from-[#FF6B2C] dark:to-orange-500 text-white text-[11px] font-bold flex items-center gap-1.5 shadow-xs hover:opacity-95 cursor-pointer shrink-0 transition-opacity"
+              >
+                <Bot className="w-3.5 h-3.5 text-amber-300 dark:text-white" />
+                <span>小助手</span>
+              </button>
             </div>
           </header>
         )}
@@ -1120,6 +1274,7 @@ export default function App() {
                 <div className="grid grid-cols-2 gap-2.5">
                   {filteredHomeItems.map((item) => {
                     const hasBounty = item.type === 'lost' && (item.rewardAmount || 0) > 0;
+                    const cardPoster = resolveUserProfile(item.ownerUid, item.ownerName, users);
                     return (
                       <article
                         key={item.id}
@@ -1177,11 +1332,18 @@ export default function App() {
                           </div>
                         </div>
 
-                        <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
-                          <span className="truncate font-medium text-slate-700 dark:text-slate-300">
-                            {(item.ownerName || '同学').replace(/\s*\(.*?\)/g, '')}
-                          </span>
-                          <span className="font-mono">
+                        <div className="px-2.5 py-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <img
+                              src={cardPoster.avatarUrl}
+                              alt={cardPoster.displayName}
+                              className="w-4 h-4 rounded-full object-cover border border-slate-200 dark:border-slate-700 bg-amber-50 shrink-0"
+                            />
+                            <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+                              {cardPoster.displayName}
+                            </span>
+                          </div>
+                          <span className="font-mono shrink-0">
                             {item.eventTime.slice(5, 16).replace('T', ' ')}
                           </span>
                         </div>
@@ -1191,6 +1353,65 @@ export default function App() {
                 </div>
               )}
             </div>
+          ) : !currentUser ? (
+            (() => {
+              const gateMeta =
+                activeTab === 'messages'
+                  ? {
+                      icon: <MessageCircle className="w-7 h-7 text-[#FF6B2C]" />,
+                      title: '请先登录',
+                      desc: '登录后可查看系统匹配提醒、认领通知并与同学私信沟通',
+                    }
+                  : activeTab === 'match'
+                  ? {
+                      icon: <FilePlus2 className="w-7 h-7 text-[#FF6B2C]" />,
+                      title: '请先登录',
+                      desc: '登录后可发布寻物启事或拾物招领，并使用智能图文匹配',
+                    }
+                  : {
+                      icon: <User className="w-7 h-7 text-[#FF6B2C]" />,
+                      title: '请先登录',
+                      desc: '登录后可查看个人资料、发帖记录、认领进度与校园钱包',
+                    };
+
+              return (
+                <div
+                  data-testid={`login-gate-${activeTab}`}
+                  className="min-h-[70vh] flex flex-col items-center justify-center px-4"
+                >
+                  <div className="w-full max-w-[340px] bg-white dark:bg-slate-900 rounded-3xl p-7 border border-slate-200/80 dark:border-slate-800 shadow-2xs text-center space-y-5">
+                    <div className="w-16 h-16 rounded-2xl bg-[#FFF6DF] dark:bg-orange-950/50 border border-orange-200/60 dark:border-orange-900/50 flex items-center justify-center mx-auto">
+                      {gateMeta.icon}
+                    </div>
+                    <div className="space-y-1.5">
+                      <h2 className="text-lg font-black text-slate-900 dark:text-white tracking-tight">
+                        {gateMeta.title}
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                        {gateMeta.desc}
+                      </p>
+                    </div>
+                    <div className="space-y-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsAuthModalOpen(true)}
+                        data-testid="login-gate-cta"
+                        className="w-full py-3 rounded-2xl bg-[#FF6B2C] hover:bg-[#E85A1E] active:scale-[0.99] text-white text-sm font-bold shadow-sm transition-all cursor-pointer"
+                      >
+                        立即登录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('home')}
+                        className="w-full py-2 rounded-xl text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer transition-colors"
+                      >
+                        返回首页继续浏览
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()
           ) : activeTab === 'messages' ? (
             <MessagesCenterView
               key={currentUser.uid}
@@ -1199,7 +1420,7 @@ export default function App() {
               messages={messages}
               users={users}
               currentUser={currentUser}
-              onUpdateCurrentUser={setCurrentUser}
+              onUpdateCurrentUser={handleUpdateCurrentUser}
               selectedThread={effectiveSelectedThread}
               onSelectThread={setSelectedThread}
               onOpenItemDetail={handleOpenItemDetail}
@@ -1234,13 +1455,15 @@ export default function App() {
               onClosePublishTab={() =>
                 handleSelectTab(previousTab === 'match' ? 'home' : previousTab)
               }
+              initialDraft={pendingAgentDraft}
+              onDraftConsumed={() => setPendingAgentDraft(null)}
             />
           ) : (
             <ProfileCenterView
               key={currentUser.uid}
               currentUser={currentUser}
               users={users}
-              onUpdateCurrentUser={setCurrentUser}
+              onUpdateCurrentUser={handleUpdateCurrentUser}
               onOpenAuthModal={() => setIsAuthModalOpen(true)}
               onLogout={handleLogout}
               isDarkMode={isDarkMode}
@@ -1266,27 +1489,37 @@ export default function App() {
             onPointerMove={handleDockPointerMove}
             onPointerUp={handleDockPointerUp}
             onPointerCancel={handleDockPointerUp}
-            className="didi-liquid-dock relative p-[3px] h-[64px] rounded-full grid grid-cols-4 items-center overflow-visible touch-none"
+            className="didi-liquid-dock relative p-[3px] h-[64px] rounded-full grid grid-cols-4 items-center overflow-visible touch-none select-none"
           >
-            {/* 1. Base Navigation Items (Visible outside the glass lens) */}
+            {/* 1. Underlay Sliding Liquid-Glass Pill (Always z-0 behind tab buttons, driven at 60/120fps by spring physics) */}
+            <div
+              ref={pillRef}
+              aria-hidden="true"
+              style={{ width: 'calc((100% - 6px) / 4)' }}
+              className="liquid-glass-pill absolute top-[3px] bottom-[3px] left-[3px] z-0 rounded-full pointer-events-none"
+            />
+
+            {/* 2. Base Navigation Items (Always z-10, crisp and stable with zero z-index pop) */}
             {/* Tab 1: 首页 */}
             <button
               type="button"
               onClick={() => {
-                if (!isDraggingPill) handleSelectTab('home');
+                if (!isDraggingPill && performance.now() > suppressClickUntilRef.current) {
+                  handleSelectTab('home');
+                }
               }}
               className="relative z-10 h-[58px] min-h-[58px] rounded-full flex flex-col items-center justify-center transition-colors cursor-pointer"
             >
               <Home
                 className={`w-[22px] h-[22px] transition-all duration-200 ${
-                  activeTab === 'home' && !isLensActive
+                  activeTab === 'home' && !isDraggingPill
                     ? 'text-slate-950 fill-[#FFF3B0] stroke-[2.5] scale-105'
                     : 'text-slate-600 stroke-[2]'
                 }`}
               />
               <span
                 className={`text-[11px] mt-0.5 tracking-tight transition-colors duration-200 ${
-                  activeTab === 'home' && !isLensActive
+                  activeTab === 'home' && !isDraggingPill
                     ? 'font-black text-slate-950'
                     : 'font-semibold text-slate-600'
                 }`}
@@ -1299,14 +1532,16 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (!isDraggingPill) handleSelectTab('messages');
+                if (!isDraggingPill && performance.now() > suppressClickUntilRef.current) {
+                  handleSelectTab('messages');
+                }
               }}
               className="relative z-10 h-[58px] min-h-[58px] rounded-full flex flex-col items-center justify-center transition-colors cursor-pointer"
             >
               <div className="relative">
                 <MessageCircle
                   className={`w-[22px] h-[22px] transition-all duration-200 ${
-                    activeTab === 'messages' && !isLensActive
+                    activeTab === 'messages' && !isDraggingPill
                       ? 'text-slate-950 fill-[#FFF3B0] stroke-[2.5] scale-105'
                       : 'text-slate-600 stroke-[2]'
                   }`}
@@ -1320,7 +1555,7 @@ export default function App() {
               </div>
               <span
                 className={`text-[11px] mt-0.5 tracking-tight transition-colors duration-200 ${
-                  activeTab === 'messages' && !isLensActive
+                  activeTab === 'messages' && !isDraggingPill
                     ? 'font-black text-slate-950'
                     : 'font-semibold text-slate-600'
                 }`}
@@ -1333,14 +1568,16 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (!isDraggingPill) handleSelectTab('match');
+                if (!isDraggingPill && performance.now() > suppressClickUntilRef.current) {
+                  handleSelectTab('match');
+                }
               }}
               aria-label="发布或匹配物品"
               className="relative z-10 h-[58px] min-h-[58px] rounded-full flex flex-col items-center justify-center transition-transform active:scale-95 cursor-pointer"
             >
               <div
                 className={`w-8 h-8 rounded-full flex items-center justify-center shadow-sm transition-all duration-200 ${
-                  activeTab === 'match' && !isLensActive
+                  activeTab === 'match' && !isDraggingPill
                     ? 'bg-slate-950 text-[#FFF3B0] scale-105'
                     : 'bg-[#FFF3B0] text-slate-950 border border-amber-200/80'
                 }`}
@@ -1349,7 +1586,7 @@ export default function App() {
               </div>
               <span
                 className={`text-[10px] mt-0.5 tracking-tight transition-colors duration-200 ${
-                  activeTab === 'match' && !isLensActive
+                  activeTab === 'match' && !isDraggingPill
                     ? 'font-black text-slate-950'
                     : 'font-semibold text-slate-600'
                 }`}
@@ -1362,20 +1599,22 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                if (!isDraggingPill) handleSelectTab('profile');
+                if (!isDraggingPill && performance.now() > suppressClickUntilRef.current) {
+                  handleSelectTab('profile');
+                }
               }}
               className="relative z-10 h-[58px] min-h-[58px] rounded-full flex flex-col items-center justify-center transition-colors cursor-pointer"
             >
               <User
                 className={`w-[22px] h-[22px] transition-all duration-200 ${
-                  activeTab === 'profile' && !isLensActive
+                  activeTab === 'profile' && !isDraggingPill
                     ? 'text-slate-950 fill-[#FFF3B0] stroke-[2.5] scale-105'
                     : 'text-slate-600 stroke-[2]'
                 }`}
               />
               <span
                 className={`text-[11px] mt-0.5 tracking-tight transition-colors duration-200 ${
-                  activeTab === 'profile' && !isLensActive
+                  activeTab === 'profile' && !isDraggingPill
                     ? 'font-black text-slate-950'
                     : 'font-semibold text-slate-600'
                 }`}
@@ -1384,65 +1623,55 @@ export default function App() {
               </span>
             </button>
 
-            {/* 2. Sliding Liquid-Glass Pill & Through-the-Glass Convex Lens Distortion Layer */}
-            {/* Resting state fills the slot snugly (3px inset); Dragging state expands larger than the entire nav bar (scale 1.18 x 1.32) */}
+            {/* 3. Floating GPU-Composited Optical Magnifier Lens (Always z-30, continuously cross-faded by spring physics) */}
             <div
+              ref={lensOverlayRef}
               aria-hidden="true"
               style={{
                 width: 'calc((100% - 6px) / 4)',
-                transform: `translateX(${visualPillProgress * 100}%) scale(${
-                  isLensActive ? '1.18, 1.32' : '1.01, 1.0'
-                })`,
+                opacity: 0,
               }}
-              className={`liquid-glass-pill absolute top-[3px] bottom-[3px] left-[3px] rounded-full pointer-events-none overflow-hidden ${
-                isLensActive ? 'z-30 liquid-glass-pill-moving' : 'z-0'
-              } ${isDraggingPill ? 'liquid-glass-pill-dragging' : ''}`}
+              className="liquid-glass-lens-overlay absolute top-[3px] bottom-[3px] left-[3px] z-30 rounded-full pointer-events-none overflow-hidden will-change-transform"
             >
-              {/* Synchronized Clipped Magnification & Refraction Layer (Visible when clicking/dragging the glass slider) */}
-              {isLensActive && (
-                <div
-                  style={{
-                    width: '400%',
-                    transform: `translateX(${-visualPillProgress * 25}%)`,
-                    filter: 'url(#liquid-lens-distortion)',
-                  }}
-                  className="h-full grid grid-cols-4 items-center bg-white/60 backdrop-blur-md"
-                >
-                  {/* Magnified & Refracted Tab 1: 首页 */}
-                  <div className="flex flex-col items-center justify-center scale-[1.32] origin-center">
-                    <Home className="w-[22px] h-[22px] text-slate-950 fill-[#FFF3B0] stroke-[2.5]" />
-                    <span className="text-[11px] mt-0.5 font-black text-slate-950 tracking-tight">
-                      首页
-                    </span>
-                  </div>
-
-                  {/* Magnified & Refracted Tab 2: 消息 */}
-                  <div className="flex flex-col items-center justify-center scale-[1.32] origin-center">
-                    <MessageCircle className="w-[22px] h-[22px] text-slate-950 fill-[#FFF3B0] stroke-[2.5]" />
-                    <span className="text-[11px] mt-0.5 font-black text-slate-950 tracking-tight">
-                      消息
-                    </span>
-                  </div>
-
-                  {/* Magnified & Refracted Tab 3: 发布 */}
-                  <div className="flex flex-col items-center justify-center scale-[1.26] origin-center">
-                    <div className="w-8 h-8 rounded-full bg-[#FFF3B0] text-slate-950 flex items-center justify-center shadow-sm border border-white">
-                      <Plus className="w-5 h-5 stroke-[2.8]" />
-                    </div>
-                    <span className="text-[10px] mt-0.5 font-black text-slate-950 tracking-tight">
-                      发布
-                    </span>
-                  </div>
-
-                  {/* Magnified & Refracted Tab 4: 我的 */}
-                  <div className="flex flex-col items-center justify-center scale-[1.32] origin-center">
-                    <User className="w-[22px] h-[22px] text-slate-950 fill-[#FFF3B0] stroke-[2.5]" />
-                    <span className="text-[11px] mt-0.5 font-black text-slate-950 tracking-tight">
-                      我的
-                    </span>
-                  </div>
+              <div
+                ref={lensTrackRef}
+                style={{ width: '400%' }}
+                className="h-full grid grid-cols-4 items-center will-change-transform"
+              >
+                {/* Magnified Tab 1: 首页 */}
+                <div className="flex flex-col items-center justify-center scale-[1.2] origin-center">
+                  <Home className="w-[22px] h-[22px] text-slate-950 fill-[#FFF3B0] stroke-[2.5]" />
+                  <span className="text-[11px] mt-0.5 font-black text-slate-950 tracking-tight">
+                    首页
+                  </span>
                 </div>
-              )}
+
+                {/* Magnified Tab 2: 消息 */}
+                <div className="flex flex-col items-center justify-center scale-[1.2] origin-center">
+                  <MessageCircle className="w-[22px] h-[22px] text-slate-950 fill-[#FFF3B0] stroke-[2.5]" />
+                  <span className="text-[11px] mt-0.5 font-black text-slate-950 tracking-tight">
+                    消息
+                  </span>
+                </div>
+
+                {/* Magnified Tab 3: 发布 */}
+                <div className="flex flex-col items-center justify-center scale-[1.16] origin-center">
+                  <div className="w-8 h-8 rounded-full bg-slate-950 text-[#FFF3B0] flex items-center justify-center shadow-sm border border-white/80">
+                    <Plus className="w-5 h-5 stroke-[2.8]" />
+                  </div>
+                  <span className="text-[10px] mt-0.5 font-black text-slate-950 tracking-tight">
+                    发布
+                  </span>
+                </div>
+
+                {/* Magnified Tab 4: 我的 */}
+                <div className="flex flex-col items-center justify-center scale-[1.2] origin-center">
+                  <User className="w-[22px] h-[22px] text-slate-950 fill-[#FFF3B0] stroke-[2.5]" />
+                  <span className="text-[11px] mt-0.5 font-black text-slate-950 tracking-tight">
+                    我的
+                  </span>
+                </div>
+              </div>
             </div>
           </nav>
         </div>
@@ -1578,14 +1807,37 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* [G5] Claim Verification Form: hidden when viewing own post or when post is already in handover/returned/delisted */}
-                  {detailItem.ownerUid === currentUser.uid ? (
+                  {!currentUser ? (
+                    <div
+                      data-testid="detail-login-required-notice"
+                      className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                        <Lock className="w-4 h-4 text-[#FF6B2C] shrink-0" />
+                        <span>
+                          {detailItem.type === 'found'
+                            ? '请先登录后再申请认领该物品'
+                            : '请先登录后再提交归还线索'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailItem(null);
+                          setIsAuthModalOpen(true);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-[#FF6B2C] hover:bg-[#E85A1E] text-white text-xs font-bold shrink-0 cursor-pointer"
+                      >
+                        去登录
+                      </button>
+                    </div>
+                  ) : detailItem.ownerUid === currentUser.uid ? (
                     <div
                       data-testid="detail-own-post-notice"
                       className="p-3 rounded-2xl bg-slate-100/80 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2"
                     >
                       <ShieldCheck className="w-4 h-4 text-slate-500 shrink-0" />
-                      <span>这是您本人发布的帖子，可在「我的」页面编辑内容或查看收到的认领与私信。</span>
+                      <span>我发布的帖子</span>
                     </div>
                   ) : detailItem.status === 'handover' ||
                     detailItem.status === 'returned' ||
@@ -1595,9 +1847,7 @@ export default function App() {
                       className="p-3 rounded-2xl bg-slate-100/80 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2"
                     >
                       <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span>
-                        该物品当前处于「{STATUS_LABELS[detailItem.status]}」状态，暂不接受新的认领申请。
-                      </span>
+                      <span>当前状态：{STATUS_LABELS[detailItem.status]}</span>
                     </div>
                   ) : (
                     <form
@@ -1657,6 +1907,11 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      if (!currentUser) {
+                        setDetailItem(null);
+                        setIsAuthModalOpen(true);
+                        return;
+                      }
                       const targetItem = detailItem;
                       setDetailItem(null);
                       setViewingUserProfile(null);
@@ -1698,7 +1953,11 @@ export default function App() {
                   >
                     <Send className="w-3.5 h-3.5" />
                     <span>
-                      {detailItem.ownerUid === currentUser.uid ? '查看该帖消息' : '给发布者发私信'}
+                      {!currentUser
+                        ? '登录后给发布者发私信'
+                        : detailItem.ownerUid === currentUser.uid
+                        ? '查看该帖消息'
+                        : '给发布者发私信'}
                     </span>
                   </button>
                 </div>
@@ -1715,6 +1974,18 @@ export default function App() {
         allItems={items}
         onClose={() => setViewingUserProfile(null)}
         onOpenItemDetail={handleOpenItemDetail}
+      />
+
+      {/* AI Hybrid RAG + Tool-Calling Assistant Drawer */}
+      <AiAgentDrawer
+        isOpen={isAiAgentOpen}
+        onClose={() => setIsAiAgentOpen(false)}
+        currentUser={currentUser}
+        onOpenItemDetail={handleOpenItemDetail}
+        onApplyPublishDraft={(draft) => {
+          setPendingAgentDraft(draft);
+          handleSelectTab('match');
+        }}
       />
 
       {/* Account Switcher Modal */}

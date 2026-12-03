@@ -32,7 +32,11 @@ service cloud.firestore {
     }
 
     function isKnownCampusRole(uid) {
-      return uid in ['admin_shx614519', 'student_li', 'demo_student_li', 'student_chen', 'student_wang', 'student_lin', 'eval_runner'];
+      return uid in ['admin_shx614519', 'student_he', 'student_yang', 'student_liu', 'eval_runner'];
+    }
+
+    function isRetiredLegacyCampusRole(uid) {
+      return uid in ['demo_student_li', 'student_chen', 'student_wang', 'student_lin'];
     }
 
     function isOwnerOrAdmin(ownerUid) {
@@ -61,7 +65,7 @@ service cloud.firestore {
         && incoming().handoverCode == existing().handoverCode
         && (
           isVerifiedAdmin()
-          || ('reviewedBy' in incoming() && incoming().reviewedBy in ['张老师', '系统管理员', 'shx614519@gmail.com', 'admin_shx614519'])
+          || ('reviewedBy' in incoming() && incoming().reviewedBy in ['苏老师', '张老师', '系统管理员', 'shx614519@gmail.com', 'admin_shx614519'])
         );
     }
 
@@ -111,6 +115,7 @@ service cloud.firestore {
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 256
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
         && data.role in ['admin', 'student']
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 65536))
         && (!('pushNotifyEnabled' in data) || data.pushNotifyEnabled is bool)
         && (!('browsedItemIds' in data) || (data.browsedItemIds is list && data.browsedItemIds.size() <= 50))
         && (!('readNotificationIds' in data) || (data.readNotificationIds is list && data.readNotificationIds.size() <= 200))
@@ -127,7 +132,7 @@ service cloud.firestore {
           'manualCategoryOverride', 'color', 'quantity', 'brand', 'rewardAmount', 'locationArea', 'locationDetail', 'location', 'eventTime',
           'conditionText', 'keywords', 'imageUrl', 'storagePath', 'imageSha256',
           'embeddingId', 'recognitionTaskId', 'recognitionStatus', 'confidence',
-          'bbox', 'latencyMs', 'modelVersion', 'recognitionSource', 'isFallback', 'fallbackReason',
+          'bbox', 'detectedObjects', 'visualDescription', 'latencyMs', 'modelVersion', 'recognitionSource', 'isFallback', 'fallbackReason',
           'status', 'ownerUid', 'ownerName',
           'ownerEmail', 'verificationQuestion', 'verificationAnswerHint',
           'isSeededDemo', 'createdAt', 'updatedAt'
@@ -141,6 +146,8 @@ service cloud.firestore {
         && data.eventTime is string && data.eventTime.size() >= 1 && data.eventTime.size() <= 64
         && data.status in ['open', 'matching', 'claiming', 'handover', 'returned', 'delisted']
         && (!('rewardAmount' in data) || (data.rewardAmount is number && data.rewardAmount >= 0 && data.rewardAmount <= 9999))
+        && (!('detectedObjects' in data) || (data.detectedObjects is list && data.detectedObjects.size() <= 10))
+        && (!('visualDescription' in data) || (data.visualDescription is string && data.visualDescription.size() <= 500))
         && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && data.createdAt is string && data.createdAt.size() <= 64;
     }
@@ -161,7 +168,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'itemId', 'itemTitle', 'idempotencyKey', 'status', 'retryCount',
           'maxRetries', 'modelVersion', 'rawModelClass', 'mappedCampusCategory',
-          'confidence', 'bbox', 'extractedColor', 'extractedBrand', 'extractedKeywords',
+          'confidence', 'bbox', 'detectedObjects', 'visualDescription', 'extractedColor', 'extractedBrand', 'extractedKeywords',
           'latencyMs', 'cacheHit', 'embeddingId', 'recognitionSource', 'isFallback', 'fallbackReason',
           'errorMessage', 'createdAt', 'updatedAt'
         ])
@@ -171,6 +178,8 @@ service cloud.firestore {
         && data.status in ['pending', 'running', 'succeeded', 'failed']
         && data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 20
         && data.modelVersion is string && data.modelVersion.size() <= 64
+        && (!('detectedObjects' in data) || (data.detectedObjects is list && data.detectedObjects.size() <= 10))
+        && (!('visualDescription' in data) || (data.visualDescription is string && data.visualDescription.size() <= 500))
         && data.createdAt is string && data.createdAt.size() <= 64;
     }
 
@@ -261,7 +270,7 @@ service cloud.firestore {
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(userId) && isValidUser(incoming()) && incoming().uid == userId && isOwnerOrAdmin(incoming().uid) && (incoming().role == 'student' || incoming().uid == 'admin_shx614519' || isVerifiedAdmin());
       allow update: if isValidId(userId) && isValidUser(incoming()) && incoming().uid == existing().uid && incoming().role == existing().role && incoming().createdAt == existing().createdAt && (isOwnerOrAdmin(existing().uid) || (incoming().diff(existing()).affectedKeys().hasOnly(['walletBalance', 'walletTransactions', 'updatedAt']) && isAuthenticatedCaller()) || (incoming().diff(existing()).affectedKeys().hasOnly(['reviews', 'updatedAt']) && isAuthenticatedCaller()));
-      allow delete: if false;
+      allow delete: if isValidId(userId) && isRetiredLegacyCampusRole(userId) && isAuthenticatedCaller();
     }
 
     match /items/{itemId} {
@@ -269,7 +278,7 @@ service cloud.firestore {
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(itemId) && isValidItem(incoming()) && incoming().id == itemId && isOwnerOrAdmin(incoming().ownerUid);
       allow update: if isValidId(itemId) && isValidItem(incoming()) && incoming().id == existing().id && incoming().ownerUid == existing().ownerUid && incoming().type == existing().type && incoming().createdAt == existing().createdAt && (isOwnerOrAdmin(existing().ownerUid) || (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) && incoming().status in ['claiming', 'handover', 'returned', 'matching'] && isAuthenticatedCaller()));
-      allow delete: if isValidId(itemId) && (isVerifiedAdmin() || existing().isSeededDemo == true || isOwnerOrAdmin(existing().ownerUid));
+      allow delete: if isValidId(itemId) && (isVerifiedAdmin() || existing().isSeededDemo == true || isOwnerOrAdmin(existing().ownerUid) || isRetiredLegacyCampusRole(existing().ownerUid));
     }
 
     match /image_embeddings/{embeddingId} {
@@ -301,7 +310,7 @@ service cloud.firestore {
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(feedbackId) && isValidFeedback(incoming()) && incoming().id == feedbackId && isOwnerOrAdmin(incoming().userUid);
       allow update: if false;
-      allow delete: if isValidId(feedbackId) && isOwnerOrAdmin(existing().userUid);
+      allow delete: if isValidId(feedbackId) && (isOwnerOrAdmin(existing().userUid) || isRetiredLegacyCampusRole(existing().userUid));
     }
 
     match /claims/{claimId} {
@@ -309,7 +318,7 @@ service cloud.firestore {
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(claimId) && isValidClaim(incoming()) && incoming().id == claimId && isOwnerOrAdmin(incoming().claimantUid) && (!exists(/databases/$(database)/documents/items/$(incoming().itemId)) || get(/databases/$(database)/documents/items/$(incoming().itemId)).data.ownerUid != incoming().claimantUid) && (incoming().status == 'pending_review' || claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03']);
       allow update: if isValidId(claimId) && isValidClaim(incoming()) && incoming().id == existing().id && (isClaimantRejectedResubmit() || isAdminClaimReview() || isHolderOrAdminHandoverCompletion() || isCompletedClaimMutualReview() || (claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03'] && isOwnerOrAdmin(incoming().claimantUid)));
-      allow delete: if isValidId(claimId) && (isVerifiedAdmin() || claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03'] || isOwnerOrAdmin(existing().claimantUid));
+      allow delete: if isValidId(claimId) && (isVerifiedAdmin() || claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03'] || isOwnerOrAdmin(existing().claimantUid) || isRetiredLegacyCampusRole(existing().claimantUid));
     }
 
     match /messages/{messageId} {
@@ -317,7 +326,7 @@ service cloud.firestore {
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(messageId) && isValidMessage(incoming()) && incoming().id == messageId && isOwnerOrAdmin(incoming().senderUid);
       allow update: if isValidId(messageId) && messageId in ['msg_demo_01', 'msg_demo_02', 'msg_demo_03'] && isValidMessage(incoming()) && incoming().id == existing().id && isOwnerOrAdmin(existing().senderUid);
-      allow delete: if isValidId(messageId) && isOwnerOrAdmin(existing().senderUid);
+      allow delete: if isValidId(messageId) && (isOwnerOrAdmin(existing().senderUid) || isRetiredLegacyCampusRole(existing().senderUid));
     }
 
     match /audit_logs/{logId} {
@@ -325,7 +334,7 @@ service cloud.firestore {
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(logId) && isValidAuditLog(incoming()) && incoming().id == logId && isOwnerOrAdmin(incoming().actorUid);
       allow update: if isValidId(logId) && logId == 'log_seed_init' && isValidAuditLog(incoming()) && incoming().id == existing().id && isOwnerOrAdmin(existing().actorUid);
-      allow delete: if isValidId(logId) && isOwnerOrAdmin(existing().actorUid);
+      allow delete: if isValidId(logId) && (isOwnerOrAdmin(existing().actorUid) || isRetiredLegacyCampusRole(existing().actorUid));
     }
   }
 }
