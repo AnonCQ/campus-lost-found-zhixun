@@ -338,6 +338,8 @@ class ClaimModel(Base):
     item_title = Column(String(200), nullable=True)
     match_id = Column(String(256), nullable=True)
     claim_type = Column(String(32), nullable=True)  # claim_found | return_lost
+    handover_mode = Column(String(32), nullable=True, default="self_handover")  # self_handover | service_center
+    meeting_note = Column(String(200), nullable=True)
     loser_uid = Column(String(128), nullable=True, index=True)
     finder_uid = Column(String(128), nullable=True, index=True)
     claimant_uid = Column(String(128), nullable=False, index=True)
@@ -362,6 +364,8 @@ class ClaimModel(Base):
             "itemTitle": self.item_title,
             "matchId": self.match_id,
             "claimType": self.claim_type,
+            "handoverMode": self.handover_mode or ("service_center" if self.finder_uid == "admin_shx614519" else "self_handover"),
+            "meetingNote": self.meeting_note,
             "loserUid": self.loser_uid,
             "finderUid": self.finder_uid,
             "claimantUid": self.claimant_uid,

@@ -51,6 +51,10 @@ def init_db():
                 ("detected_objects", "JSON"),
                 ("visual_description", "TEXT"),
             ],
+            "claims": [
+                ("handover_mode", "VARCHAR(32)"),
+                ("meeting_note", "VARCHAR(200)"),
+            ],
         }
         with engine.begin() as conn:
             for table, cols in migrations.items():

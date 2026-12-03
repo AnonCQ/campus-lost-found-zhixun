@@ -407,6 +407,7 @@ export interface MatchFeedback {
 }
 
 export type ClaimActionType = 'claim_found' | 'return_lost';
+export type HandoverMode = 'self_handover' | 'service_center';
 
 export interface ClaimRecord {
   id: string;
@@ -414,6 +415,8 @@ export interface ClaimRecord {
   itemTitle?: string;
   matchId?: string;
   claimType?: ClaimActionType;
+  handoverMode?: HandoverMode;
+  meetingNote?: string;
   loserUid?: string;
   finderUid?: string;
   claimantUid: string;

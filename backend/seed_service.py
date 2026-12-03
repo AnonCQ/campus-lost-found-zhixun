@@ -316,6 +316,9 @@ def execute_deterministic_seed(
                 item_title=c.get("itemTitle"),
                 match_id=c.get("matchId"),
                 claim_type=roles["claimType"],
+                handover_mode=c.get("handoverMode")
+                or ("service_center" if roles["finderUid"] == "admin_shx614519" else "self_handover"),
+                meeting_note=c.get("meetingNote"),
                 loser_uid=roles["loserUid"],
                 finder_uid=roles["finderUid"],
                 claimant_uid=c["claimantUid"],

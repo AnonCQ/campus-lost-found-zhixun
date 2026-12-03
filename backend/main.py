@@ -1494,6 +1494,10 @@ async def create_claim(request: Request, db: Session = Depends(get_db)):
     claim_type = "return_lost" if item.type == "lost" else "claim_found"
     loser_uid = item.owner_uid if claim_type == "return_lost" else actor.get("uid")
     finder_uid = item.owner_uid if claim_type == "claim_found" else actor.get("uid")
+    default_mode = "service_center" if item.owner_uid == "admin_shx614519" else "self_handover"
+    raw_mode = str(body.get("handoverMode") or default_mode).strip()
+    handover_mode = raw_mode if raw_mode in ("self_handover", "service_center") else default_mode
+    meeting_note = str(body.get("meetingNote") or "").strip()[:200] or None
     handover_code = str(random.randint(100000, 999999))
 
     row = existing or ClaimModel(id=claim_id, created_at=now)
@@ -1501,6 +1505,8 @@ async def create_claim(request: Request, db: Session = Depends(get_db)):
     row.item_title = item.title
     row.match_id = body.get("matchId") or row.match_id
     row.claim_type = claim_type
+    row.handover_mode = handover_mode
+    row.meeting_note = meeting_note
     row.loser_uid = loser_uid
     row.finder_uid = finder_uid
     row.claimant_uid = str(actor.get("uid"))
@@ -1518,12 +1524,17 @@ async def create_claim(request: Request, db: Session = Depends(get_db)):
     item.updated_at = now
     db.add(item)
 
+    mode_desc = (
+        "寄存服务中心（行政楼 105 室）找老师领取"
+        if handover_mode == "service_center"
+        else "双方自行约定当面交接"
+    )
     _add_audit_log(
         db,
         actor,
         "CLAIM_RESUBMIT" if existing else "CLAIM_SUBMIT",
         claim_id,
-        f"{'补充特征重新提交' if existing else '提交'}{'失物归还线索' if claim_type == 'return_lost' else '拾物认领申请'} [{item.title}]，等待管理员初审。",
+        f"{'补充特征重新提交' if existing else '提交'}{'失物归还线索' if claim_type == 'return_lost' else '拾物认领申请'} [{item.title}]，交付方式：{mode_desc}，等待对方确认。",
     )
     db.commit()
     return row.to_dict()
@@ -1536,18 +1547,35 @@ async def review_claim(claim_id: str, request: Request, db: Session = Depends(ge
     decision = str(body.get("decision") or "rejected")
     review_note = str(body.get("reviewNote") or "")[:300]
 
-    if actor.get("role") != "admin":
-        raise HTTPException(status_code=403, detail="权限不足：仅失物招领中心管理员可执行认领审核操作")
-
     claim = db.get(ClaimModel, claim_id)
     if not claim:
         raise HTTPException(status_code=404, detail="认领单不存在")
     item = db.get(ItemModel, claim.item_id)
     roles = resolve_claim_role_actors(claim.to_dict(), item.to_dict() if item else None)
+    actor_uid = str(actor.get("uid") or "")
+    is_admin = actor.get("role") == "admin"
+    is_counterparty = bool(
+        actor_uid
+        and actor_uid != claim.claimant_uid
+        and (
+            (item and item.owner_uid == actor_uid)
+            or (roles["claimType"] == "return_lost" and actor_uid == roles["loserUid"])
+            or (roles["claimType"] == "claim_found" and actor_uid == roles["finderUid"])
+        )
+    )
+    if not is_admin and not is_counterparty:
+        raise HTTPException(status_code=403, detail="权限不足：仅对方同学（帖子发布人）或服务中心老师可确认核验申请")
+
     now = _now_iso()
     clean_reviewer = _clean_name(actor.get("displayName"))
+    default_mode = "service_center" if roles["finderUid"] == "admin_shx614519" else "self_handover"
+    req_mode = str(body.get("handoverMode") or claim.handover_mode or default_mode).strip()
+    next_mode = req_mode if req_mode in ("self_handover", "service_center") else default_mode
+    if "meetingNote" in body and body.get("meetingNote") is not None:
+        claim.meeting_note = str(body.get("meetingNote") or "").strip()[:200] or None
 
     claim.claim_type = roles["claimType"]
+    claim.handover_mode = next_mode
     claim.loser_uid = roles["loserUid"]
     claim.finder_uid = roles["finderUid"]
     claim.status = decision
@@ -1567,7 +1595,7 @@ async def review_claim(claim_id: str, request: Request, db: Session = Depends(ge
             if oc.status == "pending_review":
                 oc.status = "rejected"
                 oc.reviewed_by = clean_reviewer
-                oc.review_note = "该物品已有其他申请人通过特征初审进入当面交接环节。"
+                oc.review_note = "该物品已与其他同学确认特征并进入交接环节。"
                 oc.updated_at = now
                 db.add(oc)
         if item:
@@ -1581,12 +1609,69 @@ async def review_claim(claim_id: str, request: Request, db: Session = Depends(ge
         item.updated_at = now
         db.add(item)
 
+    role_prefix = f"对方同学 {clean_reviewer}" if (is_counterparty and not is_admin) else f"服务中心 {clean_reviewer}"
+    mode_label = "服务中心代管领取" if next_mode == "service_center" else "双方自行当面交接"
     _add_audit_log(
         db,
         actor,
         "CLAIM_APPROVE" if decision == "approved_handover" else "CLAIM_REJECT",
         claim_id,
-        f"管理员审核认领单 [{claim_id}] 结果：{'审核通过进入当面交接' if decision == 'approved_handover' else '驳回'}。备注：{review_note}",
+        f"{role_prefix}处理{'归还线索单' if roles['claimType'] == 'return_lost' else '认领单'} [{claim_id}]："
+        f"{f'确认通过（{mode_label}）' if decision == 'approved_handover' else '退回补充特征'}。备注：{review_note}",
+    )
+    db.commit()
+    return claim.to_dict()
+
+
+@app.post("/api/claims/{claim_id}/handover-mode")
+async def update_claim_handover_mode(claim_id: str, request: Request, db: Session = Depends(get_db)):
+    body = await request.json()
+    actor = body.get("actor") or {}
+    next_mode = str(body.get("handoverMode") or "").strip()
+    if next_mode not in ("self_handover", "service_center"):
+        raise HTTPException(status_code=400, detail="无效的交接方式，仅支持 self_handover 或 service_center")
+
+    claim = db.get(ClaimModel, claim_id)
+    if not claim:
+        raise HTTPException(status_code=404, detail="认领单不存在")
+    if claim.status in ("completed", "rejected"):
+        raise HTTPException(status_code=400, detail="当前状态不支持更改交接方式")
+
+    item = db.get(ItemModel, claim.item_id)
+    roles = resolve_claim_role_actors(claim.to_dict(), item.to_dict() if item else None)
+    actor_uid = str(actor.get("uid") or "")
+    is_participant = bool(
+        actor.get("role") == "admin"
+        or actor_uid in (claim.claimant_uid, roles["loserUid"], roles["finderUid"])
+        or (item and actor_uid == item.owner_uid)
+    )
+    if not is_participant:
+        raise HTTPException(status_code=403, detail="仅本次认领双方同学或服务中心老师可调整交接方式")
+
+    now = _now_iso()
+    clean_note = str(body.get("meetingNote") or "").strip()[:200]
+    clean_actor = _clean_name(actor.get("displayName"))
+    auto_note = (
+        f"{clean_actor}已切换为「服务中心代管领取」，拾主放置到行政楼 105 室后，失主凭 6 位交接码找苏老师领取。"
+        if next_mode == "service_center"
+        else f"{clean_actor}已切换为「双方自行当面交接」，请私信约定校内碰面时间地点并凭 6 位交接码核销。"
+    )
+
+    claim.handover_mode = next_mode
+    claim.meeting_note = clean_note or (
+        "行政楼 105 室失物招领服务中心（找苏老师领取）"
+        if next_mode == "service_center"
+        else "双方私信约定校内地点当面交付"
+    )
+    claim.review_note = auto_note
+    claim.updated_at = now
+    db.add(claim)
+    _add_audit_log(
+        db,
+        actor,
+        "CLAIM_HANDOVER_MODE_CHANGE",
+        claim_id,
+        f"调整交接方式为：{'寄存服务中心领取' if next_mode == 'service_center' else '双方自行当面交接'}",
     )
     db.commit()
     return claim.to_dict()
@@ -1612,7 +1697,7 @@ async def verify_handover(claim_id: str, request: Request, db: Session = Depends
     is_admin = actor.get("role") == "admin"
     can_verify = is_admin or (bool(finder_uid) and actor.get("uid") == finder_uid and actor.get("uid") != loser_uid)
     if not can_verify:
-        raise HTTPException(status_code=403, detail="权限不足：仅实物持有人（拾主）或值班管理员可输入交接码完成核销")
+        raise HTTPException(status_code=403, detail="权限不足：仅实物持有人（拾主）或服务中心老师可输入交接码完成核销")
     if input_code != claim.handover_code.strip():
         raise HTTPException(status_code=400, detail="输入的 6 位交接核验码不正确，请与失主当面核对后重试")
 
