@@ -23,6 +23,8 @@ import {
   Bot,
   Lock,
   FilePlus2,
+  Users,
+  Building2,
 } from 'lucide-react';
 import {
   CAMPUS_CATEGORIES,
@@ -31,6 +33,7 @@ import {
   CampusLocationArea,
   ClaimRecord,
   DEFAULT_MATCHING_CONFIG,
+  HandoverMode,
   ImageEmbedding,
   ItemStatus,
   LostFoundItem,
@@ -150,6 +153,8 @@ export default function App() {
   // Item Detail Drawer on Home Feed
   const [detailItem, setDetailItem] = useState<LostFoundItem | null>(null);
   const [claimAnswerInput, setClaimAnswerInput] = useState('');
+  const [claimHandoverMode, setClaimHandoverMode] = useState<HandoverMode>('self_handover');
+  const [claimMeetingNote, setClaimMeetingNote] = useState('');
   const [submittingClaim, setSubmittingClaim] = useState(false);
   const [claimSuccessMsg, setClaimSuccessMsg] = useState<string | null>(null);
   const [claimErrorMsg, setClaimErrorMsg] = useState<string | null>(null);
@@ -376,6 +381,10 @@ export default function App() {
   const handleOpenItemDetail = useCallback(
     (item: LostFoundItem) => {
       setDetailItem(item);
+      setClaimHandoverMode(
+        item.ownerUid === 'admin_shx614519' ? 'service_center' : 'self_handover'
+      );
+      setClaimMeetingNote('');
       setClaimSuccessMsg(null);
       setClaimErrorMsg(null);
       setCurrentUser((prev) => {
@@ -738,17 +747,22 @@ export default function App() {
         item: detailItem,
         matchId: topMatch?.id,
         verificationAnswer: claimAnswerInput.trim(),
+        handoverMode: claimHandoverMode,
+        meetingNote: claimMeetingNote.trim() || undefined,
         actor: currentUser,
       });
       setClaimAnswerInput('');
+      setClaimMeetingNote('');
       setClaimSuccessMsg(
-        detailItem.type === 'lost'
-          ? '已提交归还线索，审核通过后可在「我的 → 认领进度与交接码」查看'
-          : '已提交认领申请，审核通过后可在「我的 → 认领进度与交接码」查看'
+        claimHandoverMode === 'service_center'
+          ? '已提交给对方与服务中心确认，确认后凭 6 位交接码到行政楼 105 室找苏老师领取'
+          : detailItem.type === 'lost'
+          ? '已发送给失主核对（无需管理员审核），可直接点击下方「给发布者发私信」商量当面交付'
+          : '已发送给拾主核对（无需管理员审核），可直接点击下方「给发布者发私信」商量当面交付'
       );
       await loadDataFromFirestore(false);
     } catch (err) {
-      setClaimErrorMsg(err instanceof Error ? err.message : '提交核验申请失败，请稍后重试');
+      setClaimErrorMsg(err instanceof Error ? err.message : '提交认领申请失败，请稍后重试');
     } finally {
       setSubmittingClaim(false);
     }
@@ -1466,6 +1480,18 @@ export default function App() {
               matches={activeMatches}
               claims={claims}
               messages={messages}
+              onOpenChatWithPartner={(itemId, partnerUid) => {
+                if (partnerUid && partnerUid !== currentUser.uid) {
+                  setSelectedThread({
+                    viewerUid: currentUser.uid,
+                    itemId,
+                    counterpartyUid: partnerUid,
+                  });
+                } else {
+                  setSelectedThread(null);
+                }
+                handleSelectTab('messages');
+              }}
               onDataMutated={() => loadDataFromFirestore(false)}
             />
           )}
@@ -1843,17 +1869,63 @@ export default function App() {
                   ) : (
                     <form
                       onSubmit={handleQuickClaimSubmit}
-                      className="p-3.5 rounded-2xl bg-blue-50/60 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-800 space-y-2"
+                      className="p-3.5 rounded-2xl bg-blue-50/60 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-800 space-y-2.5"
                     >
-                      <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                        <ShieldCheck className="w-4 h-4 text-[#0066CC]" />
-                        <span>
-                          {detailItem.type === 'found' ? '申请认领该物品' : '提供线索 / 归还该失物'}
+                      <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center justify-between gap-1.5">
+                        <span className="flex items-center gap-1.5">
+                          <ShieldCheck className="w-4 h-4 text-[#0066CC]" />
+                          <span>
+                            {detailItem.type === 'found' ? '发起认领并约定交接' : '提供线索 / 归还失物'}
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          对方确认即可，免审核
                         </span>
                       </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setClaimHandoverMode('self_handover')}
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                            claimHandoverMode === 'self_handover'
+                              ? 'bg-[#FF6B2C] text-white border-[#FF6B2C]'
+                              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          <Users className="w-3.5 h-3.5" />
+                          <span>双方自行当面交接</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setClaimHandoverMode('service_center')}
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                            claimHandoverMode === 'service_center'
+                              ? 'bg-[#0066CC] text-white border-[#0066CC]'
+                              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          <Building2 className="w-3.5 h-3.5" />
+                          <span>放服务中心找老师领</span>
+                        </button>
+                      </div>
+
                       <div className="text-[11px] text-slate-600 dark:text-slate-300">
                         核对问题：{detailItem.verificationQuestion || '请描述物品独有特征：'}
                       </div>
+
+                      <input
+                        type="text"
+                        value={claimMeetingNote}
+                        onChange={(e) => setClaimMeetingNote(e.target.value)}
+                        placeholder={
+                          claimHandoverMode === 'service_center'
+                            ? '可选备注：如预计放至行政楼 105 室服务台的时间'
+                            : '可选备注：如约定下课后在二教/图书馆门口当面交接'
+                        }
+                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-800 dark:text-white border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+
                       <div className="flex items-center gap-2">
                         <input
                           type="text"
@@ -1864,8 +1936,8 @@ export default function App() {
                           }}
                           placeholder={
                             detailItem.type === 'found'
-                              ? '填写物品特征提交认领审核...'
-                              : '填写拾获实物特征提供归还线索...'
+                              ? '填写物品特征发给对方同学核对...'
+                              : '填写拾获特征发给失主核对...'
                           }
                           className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-slate-800 dark:text-white border border-slate-200 dark:border-slate-700 rounded-xl"
                         />
@@ -1874,7 +1946,7 @@ export default function App() {
                           disabled={submittingClaim || !claimAnswerInput.trim()}
                           className="px-3 py-1.5 rounded-xl bg-[#0066CC] text-white text-xs font-bold cursor-pointer disabled:opacity-50 shrink-0"
                         >
-                          {submittingClaim ? '提交中...' : '提交'}
+                          {submittingClaim ? '提交中...' : '发送给对方'}
                         </button>
                       </div>
                       {claimSuccessMsg && (
