@@ -3,7 +3,7 @@ SQLAlchemy Database Engine & Session Management
 Supports SQLite (local default, zero config) and MySQL (via DATABASE_URL).
 """
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from backend.config import DATABASE_URL
 
@@ -40,3 +40,26 @@ def get_db():
 def init_db():
     from backend import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
+    # Lightweight additive column migration for existing SQLite databases
+    if is_sqlite:
+        migrations = {
+            "items": [
+                ("detected_objects", "JSON"),
+                ("visual_description", "TEXT"),
+            ],
+            "recognition_tasks": [
+                ("detected_objects", "JSON"),
+                ("visual_description", "TEXT"),
+            ],
+        }
+        with engine.begin() as conn:
+            for table, cols in migrations.items():
+                existing_cols = {
+                    row[1]
+                    for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
+                }
+                for col_name, col_type in cols:
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
+                        )

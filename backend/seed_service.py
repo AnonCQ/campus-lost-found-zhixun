@@ -85,8 +85,28 @@ def execute_deterministic_seed(
 
     existing_items = db.query(ItemModel).all()
     existing_embs = db.query(ImageEmbeddingModel).all()
+    existing_users = {u.uid: u for u in db.query(UserModel).all()}
 
-    if mode == "if_empty" and len(existing_items) >= len(seed_items) and len(existing_embs) > 0:
+    legacy_retired_uids = ("demo_student_li", "student_chen", "student_wang", "student_lin")
+    users_roster_migrated = (
+        all(u["uid"] in existing_users for u in seed_users)
+        and existing_users.get("admin_shx614519") is not None
+        and existing_users["admin_shx614519"].display_name == "苏老师"
+        and existing_users.get("student_he") is not None
+        and existing_users["student_he"].student_id == "2024900330"
+        and existing_users.get("student_yang") is not None
+        and existing_users["student_yang"].student_id == "2024900348"
+        and existing_users.get("student_liu") is not None
+        and existing_users["student_liu"].student_id == "2024900341"
+        and all(uid not in existing_users for uid in legacy_retired_uids)
+    )
+
+    if (
+        mode == "if_empty"
+        and len(existing_items) >= len(seed_items)
+        and len(existing_embs) > 0
+        and users_roster_migrated
+    ):
         valid_clip_embs = all(
             e.model_version == EMBEDDING_MODEL_VERSION and e.dimension >= 256
             for e in existing_embs
@@ -118,6 +138,13 @@ def execute_deterministic_seed(
         ImageEmbeddingModel,
     ):
         db.query(model_cls).delete()
+    db.flush()
+
+    # Remove retired legacy preset user accounts
+    for retired_uid in legacy_retired_uids:
+        old_u = db.get(UserModel, retired_uid)
+        if old_u:
+            db.delete(old_u)
     db.flush()
 
     # 1. Users
@@ -345,7 +372,7 @@ def execute_deterministic_seed(
             AuditLogModel(
                 id=f"audit_reset_{int(datetime.now().timestamp())}",
                 actor_uid=actor.get("uid", "admin_shx614519"),
-                actor_name=actor.get("displayName", "张老师"),
+                actor_name=actor.get("displayName", "苏老师"),
                 actor_role=actor.get("role", "admin"),
                 action="DEMO_DATA_RESET",
                 target_id="items_16_deterministic",

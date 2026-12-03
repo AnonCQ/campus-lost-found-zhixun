@@ -216,6 +216,22 @@ export async function getOrEncodeCachedEmbedding(params: {
   };
 }
 
+function sanitizeAvatarUrl(raw: string | undefined, fallback: string | undefined): string | undefined {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (/^data:image\/(jpeg|jpg|png|webp|svg\+xml);base64,/i.test(trimmed)) {
+    if (trimmed.length > 65536) {
+      throw new Error('头像图片体积过大，请重新选择图片后保存');
+    }
+    return trimmed;
+  }
+  if (/^(https?:\/\/|\/)/i.test(trimmed)) {
+    return trimmed.slice(0, 2048);
+  }
+  return fallback;
+}
+
 export async function updateUserProfileInFirestore(
   uid: string,
   updates: {
@@ -229,12 +245,13 @@ export async function updateUserProfileInFirestore(
     birthday?: string;
     avatarUrl?: string;
   },
-  _currentProfile: UserProfile
+  currentProfile: UserProfile
 ): Promise<UserProfile> {
+  const safeAvatarUrl = sanitizeAvatarUrl(updates.avatarUrl, currentProfile.avatarUrl);
   return requestJson<UserProfile>(`/api/users/${encodeURIComponent(uid)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...updates, recordAudit: true }),
+    body: JSON.stringify({ ...updates, avatarUrl: safeAvatarUrl, recordAudit: true }),
   });
 }
 

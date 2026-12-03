@@ -106,6 +106,8 @@ class ItemModel(Base):
     recognition_status = Column(String(32), nullable=True, default="succeeded")
     confidence = Column(Float, nullable=True)
     bbox = Column(JSON, nullable=True)
+    detected_objects = Column(JSON, nullable=True)
+    visual_description = Column(Text, nullable=True)
     latency_ms = Column(Integer, nullable=True)
     model_version = Column(String(100), nullable=True)
     recognition_source = Column(String(32), nullable=True)
@@ -153,6 +155,8 @@ class ItemModel(Base):
             "recognitionStatus": self.recognition_status,
             "confidence": self.confidence,
             "bbox": self.bbox,
+            "detectedObjects": self.detected_objects,
+            "visualDescription": self.visual_description,
             "latencyMs": self.latency_ms,
             "modelVersion": self.model_version,
             "recognitionSource": self.recognition_source,
@@ -214,6 +218,8 @@ class RecognitionTaskModel(Base):
     mapped_campus_category = Column(String(64), nullable=True)
     confidence = Column(Float, nullable=True)
     bbox = Column(JSON, nullable=True)
+    detected_objects = Column(JSON, nullable=True)
+    visual_description = Column(Text, nullable=True)
     extracted_color = Column(String(64), nullable=True)
     extracted_brand = Column(String(100), nullable=True)
     extracted_keywords = Column(JSON, nullable=True, default=list)
@@ -241,6 +247,8 @@ class RecognitionTaskModel(Base):
             "mappedCampusCategory": self.mapped_campus_category,
             "confidence": self.confidence,
             "bbox": self.bbox,
+            "detectedObjects": self.detected_objects,
+            "visualDescription": self.visual_description,
             "extractedColor": self.extracted_color,
             "extractedBrand": self.extracted_brand,
             "extractedKeywords": self.extracted_keywords or [],

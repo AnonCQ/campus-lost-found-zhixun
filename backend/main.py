@@ -32,10 +32,13 @@ from backend.agent_service import get_agent_provider_status, run_campus_agent_ch
 from backend.ai_engine import ai_engine
 from backend.rag_service import rag_service
 from backend.auth_service import (
+    get_sms_status,
     get_smtp_status,
     send_email_verification_code,
+    send_sms_verification_code,
     verify_email_code_login,
     verify_password_login,
+    verify_sms_code_login,
 )
 from backend.config import (
     ADMIN_WHITELIST_EMAIL,
@@ -435,6 +438,39 @@ async def auth_email_login(request: Request, db: Session = Depends(get_db)):
     return {"ok": True, "user": res["user"]}
 
 
+@app.get("/api/auth/sms-status")
+def auth_sms_status():
+    sms = get_sms_status()
+    return {
+        "ok": True,
+        "configured": sms["configured"],
+        "message": "" if sms["configured"] else "手机短信验证码暂未开通（短信服务未配置）",
+    }
+
+
+@app.post("/api/auth/sms-code")
+async def auth_sms_code(request: Request, db: Session = Depends(get_db)):
+    body = await request.json()
+    users = [u.to_dict() for u in db.query(UserModel).all()]
+    res = send_sms_verification_code(users, str(body.get("phone", "")))
+    if not res["ok"]:
+        return JSONResponse(
+            status_code=res["status"],
+            content={**res, "configured": res.get("code") != "SMS_NOT_CONFIGURED"},
+        )
+    return {**res, "configured": True}
+
+
+@app.post("/api/auth/sms-login")
+async def auth_sms_login(request: Request, db: Session = Depends(get_db)):
+    body = await request.json()
+    users = [u.to_dict() for u in db.query(UserModel).all()]
+    res = verify_sms_code_login(users, str(body.get("phone", "")), str(body.get("code", "")))
+    if not res["ok"]:
+        return JSONResponse(status_code=res["status"], content=res)
+    return {"ok": True, "user": res["user"]}
+
+
 # =========================================================================
 # 3. Local Image Upload Storage (Replaces Firebase Cloud Storage)
 # =========================================================================
@@ -602,7 +638,7 @@ async def api_rag_query(request: Request, db: Session = Depends(get_db)):
 async def api_agent_chat(request: Request, db: Session = Depends(get_db)):
     body = await request.json()
     messages = body.get("messages") or []
-    current_user = body.get("currentUser") or {"uid": "demo_student_li", "displayName": "李明轩", "role": "student"}
+    current_user = body.get("currentUser") or {"uid": "guest", "displayName": "未登录访客", "role": "student"}
     return run_campus_agent_chat(messages, db, current_user)
 
 
@@ -765,7 +801,13 @@ async def upsert_user(uid: str, request: Request, db: Session = Depends(get_db))
     if "birthday" in body:
         user.birthday = str(body["birthday"] or "").strip()[:30]
     if "avatarUrl" in body and body["avatarUrl"]:
-        user.avatar_url = str(body["avatarUrl"]).strip()[:1000]
+        raw_avatar = str(body["avatarUrl"]).strip()
+        if re.match(r"^data:image/(jpeg|jpg|png|webp|svg\+xml);base64,", raw_avatar, re.I):
+            if len(raw_avatar) > 65536:
+                raise HTTPException(status_code=400, detail="头像图片体积过大，请重新选择图片后保存")
+            user.avatar_url = raw_avatar
+        elif re.match(r"^(https?://|/)", raw_avatar, re.I):
+            user.avatar_url = raw_avatar[:2048]
     user.updated_at = now
     db.add(user)
 
@@ -960,7 +1002,7 @@ async def publish_item_workflow(request: Request, db: Session = Depends(get_db))
         recognition_status="running",
         model_version=RECOGNITION_MODEL_VERSION,
         status="open",
-        owner_uid=str(actor.get("uid") or "demo_student_li"),
+        owner_uid=str(actor.get("uid") or "student_he"),
         owner_name=str(actor.get("displayName") or "同学"),
         owner_email=str(actor.get("email") or ""),
         verification_question=str(body.get("verificationQuestion") or "")[:280] or None,
@@ -1037,6 +1079,8 @@ async def publish_item_workflow(request: Request, db: Session = Depends(get_db))
         task_row.mapped_campus_category = mapped_cat
         task_row.confidence = float(recog_data.get("confidence", 0.0))
         task_row.bbox = recog_data.get("bbox", [0, 0, 0, 0])
+        task_row.detected_objects = recog_data.get("detectedObjects") or None
+        task_row.visual_description = str(recog_data.get("visualDescription") or "")[:500] or None
         task_row.extracted_color = recog_data.get("color") or item_row.color
         task_row.extracted_brand = recog_data.get("brand") or item_row.brand
         task_row.extracted_keywords = recog_data.get("keywords") or []
@@ -1060,6 +1104,8 @@ async def publish_item_workflow(request: Request, db: Session = Depends(get_db))
         item_row.is_fallback = task_row.is_fallback
         item_row.confidence = task_row.confidence
         item_row.bbox = task_row.bbox
+        item_row.detected_objects = task_row.detected_objects
+        item_row.visual_description = task_row.visual_description
         item_row.latency_ms = latency_ms
         item_row.status = "matching"
         item_row.updated_at = done_iso
@@ -1329,6 +1375,8 @@ async def retry_task(task_id: str, request: Request, db: Session = Depends(get_d
         task.mapped_campus_category = recog["mappedCampusCategory"]
         task.confidence = recog["confidence"]
         task.bbox = recog["bbox"]
+        task.detected_objects = recog.get("detectedObjects") or None
+        task.visual_description = str(recog.get("visualDescription") or "")[:500] or None
         task.latency_ms = recog["latencyMs"]
         task.cache_hit = bool(emb_res["cacheHit"]) if emb_res else task.cache_hit
         task.embedding_id = emb_res["embedding"]["id"] if emb_res else item.embedding_id
@@ -1341,6 +1389,8 @@ async def retry_task(task_id: str, request: Request, db: Session = Depends(get_d
         item.recognition_status = "succeeded"
         item.confidence = task.confidence
         item.bbox = task.bbox
+        item.detected_objects = task.detected_objects
+        item.visual_description = task.visual_description
         item.latency_ms = task.latency_ms
         item.updated_at = now
         db.add(task)
@@ -1761,7 +1811,7 @@ async def send_message(request: Request, db: Session = Depends(get_db)):
         id=f"msg_{int(time.time() * 1000)}_{secrets.token_hex(2)}",
         item_id=str(body.get("itemId") or ""),
         item_title=str(body.get("itemTitle") or "")[:150] or None,
-        sender_uid=str(actor.get("uid") or "demo_student_li"),
+        sender_uid=str(actor.get("uid") or "student_he"),
         sender_name=_clean_name(actor.get("displayName")),
         sender_role=str(actor.get("role") or "student"),
         receiver_uid=str(body.get("receiverUid") or "admin_shx614519"),
