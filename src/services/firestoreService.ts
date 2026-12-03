@@ -10,6 +10,7 @@ import {
   CampusCategory,
   ClaimRecord,
   DEFAULT_MATCHING_CONFIG,
+  HandoverMode,
   ImageEmbedding,
   LostFoundItem,
   MatchingWeightsConfig,
@@ -519,6 +520,8 @@ export async function createClaimRequest(params: {
   item: LostFoundItem;
   matchId?: string;
   verificationAnswer: string;
+  handoverMode?: HandoverMode;
+  meetingNote?: string;
   actor: UserProfile;
 }): Promise<ClaimRecord> {
   return requestJson<ClaimRecord>('/api/claims', {
@@ -528,22 +531,51 @@ export async function createClaimRequest(params: {
       itemId: params.item.id,
       matchId: params.matchId,
       verificationAnswer: params.verificationAnswer,
+      handoverMode: params.handoverMode,
+      meetingNote: params.meetingNote,
       actor: params.actor,
     }),
   });
 }
 
-export async function reviewClaimByAdmin(
+export async function confirmOrRejectClaim(
   claim: ClaimRecord,
   _item: LostFoundItem | undefined,
   decision: 'approved_handover' | 'rejected',
   reviewNote: string,
-  adminActor: UserProfile
+  actor: UserProfile,
+  options?: { handoverMode?: HandoverMode; meetingNote?: string }
 ): Promise<void> {
   await requestJson(`/api/claims/${encodeURIComponent(claim.id)}/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ decision, reviewNote, actor: adminActor }),
+    body: JSON.stringify({
+      decision,
+      reviewNote,
+      actor,
+      handoverMode: options?.handoverMode,
+      meetingNote: options?.meetingNote,
+    }),
+  });
+}
+
+export const reviewClaimByAdmin = confirmOrRejectClaim;
+
+export async function updateClaimHandoverMode(
+  claim: ClaimRecord,
+  _item: LostFoundItem | undefined,
+  nextMode: HandoverMode,
+  meetingNote: string | undefined,
+  actor: UserProfile
+): Promise<void> {
+  await requestJson(`/api/claims/${encodeURIComponent(claim.id)}/handover-mode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      handoverMode: nextMode,
+      meetingNote,
+      actor,
+    }),
   });
 }
 
