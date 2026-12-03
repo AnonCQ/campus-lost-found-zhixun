@@ -80,7 +80,7 @@
   border-color: rgba(255, 255, 255, 0.88);
 }
 
-/* Resting Pill: Very Pale / Light Yellow Liquid Glass Capsule */
+/* Resting & Spring-Driven Liquid-Glass Pill (GPU-Composited, Zero SVG Filter Jank) */
 .liquid-glass-pill {
   background: radial-gradient(
     125% 135% at 50% 10%,
@@ -88,45 +88,39 @@
     rgba(255, 250, 212, 0.92) 55%,
     rgba(255, 244, 178, 0.88) 100%
   );
-  backdrop-filter: blur(18px) saturate(180%);
-  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  backdrop-filter: blur(14px) saturate(180%);
+  -webkit-backdrop-filter: blur(14px) saturate(180%);
   box-shadow:
     0 6px 16px rgba(250, 204, 21, 0.14),
     inset 0 2px 3px rgba(255, 255, 255, 0.98),
     inset 0 -2px 3px rgba(234, 179, 8, 0.12);
   border: 1.5px solid rgba(255, 255, 255, 0.95);
-  transition:
-    transform 0.44s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.28s ease,
-    background 0.24s ease,
-    border-color 0.24s ease;
+  will-change: transform;
+  transform-origin: center center;
+  contain: layout style;
 }
 
-/* Moving / Dragging Oversized Convex Water-Droplet Lens (Pale Yellow Tint) */
-.liquid-glass-pill-moving {
-  background: radial-gradient(
-    118% 118% at 50% 15%,
-    rgba(255, 255, 255, 0.76) 0%,
-    rgba(255, 253, 238, 0.52) 48%,
-    rgba(255, 248, 204, 0.42) 82%,
-    rgba(255, 242, 172, 0.48) 100%
-  );
-  backdrop-filter: url(#liquid-refraction-filter) blur(5px) saturate(210%);
-  -webkit-backdrop-filter: blur(5px) saturate(210%);
+/* Smooth GPU-Composited Optical Sheen & Convex Lens Overlay (Opacity & Transform Driven by Spring Physics) */
+.liquid-glass-lens-overlay {
+  background:
+    radial-gradient(
+      115% 115% at 50% 12%,
+      rgba(255, 255, 255, 0.86) 0%,
+      rgba(255, 253, 238, 0.72) 52%,
+      rgba(255, 248, 204, 0.62) 85%,
+      rgba(255, 242, 172, 0.66) 100%
+    );
+  backdrop-filter: blur(10px) saturate(190%);
+  -webkit-backdrop-filter: blur(10px) saturate(190%);
+  border: 1.5px solid rgba(255, 255, 255, 0.96);
   box-shadow:
-    0 18px 36px rgba(15, 23, 42, 0.2),
-    0 0 18px rgba(254, 240, 138, 0.35),
-    inset 0 3.5px 5px rgba(255, 255, 255, 0.99),
-    inset 0 6px 10px rgba(254, 240, 138, 0.55),
-    inset 0 -4px 8px rgba(251, 113, 133, 0.36),
-    inset 4px 0 9px rgba(56, 189, 248, 0.36),
-    inset -4px 0 9px rgba(254, 240, 138, 0.5);
-  border: 1.5px solid rgba(255, 255, 255, 0.98);
+    inset 0 3px 5px rgba(255, 255, 255, 0.99),
+    inset 0 6px 10px rgba(254, 240, 138, 0.45),
+    inset 0 -3px 7px rgba(251, 113, 133, 0.24),
+    inset 3px 0 8px rgba(56, 189, 248, 0.24),
+    inset -3px 0 8px rgba(254, 240, 138, 0.38);
+  will-change: transform, opacity;
+  transform-origin: center center;
+  contain: layout style;
 }
 
-.liquid-glass-pill-dragging {
-  transition:
-    box-shadow 0.18s ease,
-    background 0.18s ease,
-    border-color 0.18s ease !important;
-}

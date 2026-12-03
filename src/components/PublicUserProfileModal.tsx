@@ -35,6 +35,25 @@ export function getFallbackAvatarForUid(uid?: string): string {
   return FALLBACK_AVATARS[hash % FALLBACK_AVATARS.length];
 }
 
+export function resolveValidAvatarUrl(rawUrl?: string, uid?: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return getFallbackAvatarForUid(uid);
+  // Guard against legacy 1000-char truncated base64 Data URLs from before the avatar upload fix
+  if (trimmed.startsWith('data:image/')) {
+    const commaIdx = trimmed.indexOf(',');
+    const payload = commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : '';
+    const looksTruncatedLegacy = trimmed.length === 1000 && !trimmed.endsWith('=');
+    if (commaIdx < 0 || payload.length < 32 || looksTruncatedLegacy) {
+      return getFallbackAvatarForUid(uid);
+    }
+    return trimmed;
+  }
+  if (/^(https?:\/\/|\/)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return getFallbackAvatarForUid(uid);
+}
+
 /**
  * Resolves a full UserProfile by UID or fallback display name across live Firestore users + SEED_USERS.
  */
@@ -51,7 +70,7 @@ export function resolveUserProfile(
       return {
         ...byUid,
         displayName: cleanDisplayName(byUid.displayName),
-        avatarUrl: byUid.avatarUrl || getFallbackAvatarForUid(byUid.uid),
+        avatarUrl: resolveValidAvatarUrl(byUid.avatarUrl, byUid.uid),
       };
     }
   }
@@ -65,7 +84,7 @@ export function resolveUserProfile(
       return {
         ...byName,
         displayName: cleanDisplayName(byName.displayName),
-        avatarUrl: byName.avatarUrl || getFallbackAvatarForUid(byName.uid),
+        avatarUrl: resolveValidAvatarUrl(byName.avatarUrl, byName.uid),
       };
     }
   }
@@ -242,7 +261,7 @@ export function resolveConversationCounterparty(params: {
 
 interface PublicUserProfileModalProps {
   user: UserProfile | null;
-  currentUser: UserProfile;
+  currentUser: UserProfile | null;
   allItems: LostFoundItem[];
   onClose: () => void;
   onOpenItemDetail: (item: LostFoundItem) => void;
@@ -309,9 +328,9 @@ export const PublicUserProfileModal: React.FC<PublicUserProfileModalProps> = ({
 
   if (!user) return null;
 
-  const isMe = user.uid === currentUser.uid;
+  const isMe = Boolean(currentUser && user.uid === currentUser.uid);
   const nickname = cleanDisplayName(user.displayName);
-  const avatarSrc = user.avatarUrl || getFallbackAvatarForUid(user.uid);
+  const avatarSrc = resolveValidAvatarUrl(user.avatarUrl, user.uid);
   const { foundItems, lostItems, reviews, positiveRate, creditTierLabel } = userItemsAndStats;
   const gridItems = activeTab === 'found' ? foundItems : lostItems;
 

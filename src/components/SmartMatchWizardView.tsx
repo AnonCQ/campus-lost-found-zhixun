@@ -23,6 +23,7 @@ import {
   X,
   FilePlus2,
   HandHeart,
+  ScanSearch,
 } from 'lucide-react';
 import {
   CAMPUS_CATEGORIES,
@@ -31,6 +32,7 @@ import {
   CampusLocationArea,
   composeCampusLocation,
   DEFAULT_MATCHING_CONFIG,
+  DetectedObjectBox,
   ImageEmbedding,
   LostFoundItem,
   MatchRecord,
@@ -45,7 +47,7 @@ import {
 } from '../services/firestoreService';
 import { executeThreeWayRecallAndRerank } from '../services/matchingEngine';
 import { ResilientItemImage } from './QrCodeSvg';
-import { AgentPublishDraft } from './AiAgentDrawer';
+import type { AgentPublishDraft } from './AiAgentDrawer';
 
 type EvaluatedCandidate = ReturnType<typeof executeThreeWayRecallAndRerank>['matches'][number];
 
@@ -54,13 +56,13 @@ interface SmartMatchWizardViewProps {
   embeddings: ImageEmbedding[];
   matches: MatchRecord[];
   currentUser: UserProfile;
-  initialDraft?: AgentPublishDraft | null;
-  onDraftConsumed?: () => void;
   onDataMutated: () => Promise<void>;
   onOpenChatForItem: (itemId: string) => void;
   onOpenItemDetail: (item: LostFoundItem) => void;
   onPublishedNewItem: (item: LostFoundItem) => void;
   onClosePublishTab?: () => void;
+  initialDraft?: AgentPublishDraft | null;
+  onDraftConsumed?: () => void;
 }
 
 function getCurrentLocalDateTimeValue(): string {
@@ -74,13 +76,13 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
   embeddings,
   matches,
   currentUser,
-  initialDraft,
-  onDraftConsumed,
   onDataMutated,
   onOpenChatForItem,
   onOpenItemDetail,
   onPublishedNewItem,
   onClosePublishTab,
+  initialDraft,
+  onDraftConsumed,
 }) => {
   // Step 0: Xianyu-style two-option chooser ('chooser' | 'form')
   const [stepMode, setStepMode] = useState<'chooser' | 'form'>('chooser');
@@ -110,6 +112,13 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
   const [showImageSourcePrompt, setShowImageSourcePrompt] = useState(false);
   const [isCameraModalOpen, setIsCameraModalOpen] = useState(false);
 
+  // Live zero-shot visual object detection state
+  const [recognizingImage, setRecognizingImage] = useState(false);
+  const [detectedBoxes, setDetectedBoxes] = useState<DetectedObjectBox[]>([]);
+  const [activeBoxIndex, setActiveBoxIndex] = useState<number>(0);
+  const [visualDescription, setVisualDescription] = useState<string>('');
+  const [suggestedTitle, setSuggestedTitle] = useState<string>('');
+
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -128,12 +137,14 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
 
   useEffect(() => {
     if (!initialDraft) return;
-    setStepMode('form');
     setRoleMode(initialDraft.type === 'found' ? 'found' : 'lost');
+    setStepMode('form');
     setTitle(initialDraft.title || '');
     setDescription(initialDraft.description || '');
-    setCampusCategory(initialDraft.campusCategory || '数码电子');
-    setUserManuallySelectedCategory(true);
+    if (initialDraft.campusCategory && initialDraft.campusCategory !== 'unknown') {
+      setCampusCategory(initialDraft.campusCategory);
+      setUserManuallySelectedCategory(true);
+    }
     setColor(initialDraft.color || '');
     setBrand(initialDraft.brand || '');
     const validArea = CAMPUS_LOCATION_AREAS.includes(initialDraft.locationArea as CampusLocationArea)
@@ -141,15 +152,33 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
       : '其他';
     setLocationArea(validArea);
     setLocationDetail(initialDraft.locationDetail || '');
-    setRewardAmount(initialDraft.type === 'lost' ? Number(initialDraft.rewardAmount || 0) : 0);
+    setRewardAmount(
+      initialDraft.type === 'lost' ? Math.max(0, Number(initialDraft.rewardAmount || 0)) : 0
+    );
     setVerificationQuestion(initialDraft.verificationQuestion || '');
-    setDraftItemId(`item_${initialDraft.type}_${Date.now()}`);
+    setEventTime(getCurrentLocalDateTimeValue());
     setHasSearched(false);
     setCandidateResults([]);
     setPublishedSuccessItem(null);
     setErrorMsg(null);
+    setDraftItemId(`item_${initialDraft.type === 'found' ? 'found' : 'lost'}_${Date.now()}`);
     onDraftConsumed?.();
   }, [initialDraft, onDraftConsumed]);
+
+  const applyDetectedObjectToForm = (box: DetectedObjectBox, forceReplaceText = false) => {
+    if (box.campusCategory && box.campusCategory !== 'unknown') {
+      setCampusCategory(box.campusCategory);
+    }
+    if (box.color && box.color !== '未知' && (forceReplaceText || !color.trim())) {
+      setColor(box.color);
+    }
+    if (box.brand && (forceReplaceText || !brand.trim())) {
+      setBrand(box.brand);
+    }
+    if (box.label && (forceReplaceText || !title.trim())) {
+      setTitle(box.label);
+    }
+  };
 
   const runQuickCategoryRecognition = async (opts: {
     b64?: string;
@@ -163,10 +192,15 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
     const imgUrl = opts.imgUrl !== undefined ? opts.imgUrl : previewUrl;
     const titleText = (opts.titleText !== undefined ? opts.titleText : title).trim();
     const descText = (opts.descText !== undefined ? opts.descText : description).trim();
-    if (!b64 && !imgUrl && !titleText && !descText) return;
+    const hasVisual = Boolean(b64 || imgUrl);
+    if (!hasVisual && !titleText && !descText) return;
+
+    if (hasVisual) {
+      setRecognizingImage(true);
+    }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 14000);
     try {
       const resp = await fetch('/api/tasks/recognize', {
         method: 'POST',
@@ -175,7 +209,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         body: JSON.stringify({
           taskId: `task_auto_${Date.now()}`,
           itemId: draftItemId,
-          idempotencyKey: `idem_auto_${draftItemId}_${titleText.slice(0, 16)}`,
+          idempotencyKey: `idem_auto_${draftItemId}_${titleText.slice(0, 16)}_${hasVisual ? 'img' : 'txt'}`,
           base64Image: b64 || undefined,
           mimeType: mType,
           imageUrl: imgUrl || undefined,
@@ -195,10 +229,48 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
       if (!brand.trim() && recogData?.brand) {
         setBrand(recogData.brand);
       }
+
+      if (hasVisual) {
+        const boxes: DetectedObjectBox[] = Array.isArray(recogData?.detectedObjects)
+          ? recogData.detectedObjects
+          : Array.isArray(recogData?.bbox) &&
+            recogData.bbox.length === 4 &&
+            recogData.bbox[2] > recogData.bbox[0] &&
+            recogData.bbox[3] > recogData.bbox[1]
+          ? [
+              {
+                label: recogData.labelZh || recogData.suggestedTitle || recogData.rawModelClass || '识别物品',
+                rawModelClass: recogData.rawModelClass || 'object',
+                campusCategory: mapped || 'unknown',
+                confidence: typeof recogData.confidence === 'number' ? recogData.confidence : 0.8,
+                bbox: recogData.bbox as [number, number, number, number],
+                color: recogData.color || undefined,
+                brand: recogData.brand || undefined,
+              },
+            ]
+          : [];
+        setDetectedBoxes(boxes);
+        setActiveBoxIndex(0);
+
+        const nextSuggestedTitle = String(recogData?.suggestedTitle || recogData?.labelZh || '').trim();
+        const nextVisualDesc = String(recogData?.visualDescription || '').trim();
+        setSuggestedTitle(nextSuggestedTitle);
+        setVisualDescription(nextVisualDesc);
+
+        if (!titleText && nextSuggestedTitle) {
+          setTitle(nextSuggestedTitle);
+        }
+        if (!descText && nextVisualDesc) {
+          setDescription(nextVisualDesc);
+        }
+      }
     } catch {
       // Non-blocking quick recognition
     } finally {
       clearTimeout(timer);
+      if (hasVisual) {
+        setRecognizingImage(false);
+      }
     }
   };
 
@@ -207,6 +279,10 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
     if (!file) return;
     setErrorMsg(null);
     setShowImageSourcePrompt(false);
+    setDetectedBoxes([]);
+    setActiveBoxIndex(0);
+    setVisualDescription('');
+    setSuggestedTitle('');
     try {
       const processed = await processImageExifAndSha256(file);
       setPreviewUrl(processed.dataUrl);
@@ -273,6 +349,10 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         if (!blob) return;
         const file = new File([blob], `camera_${Date.now()}.jpg`, { type: 'image/jpeg' });
         try {
+          setDetectedBoxes([]);
+          setActiveBoxIndex(0);
+          setVisualDescription('');
+          setSuggestedTitle('');
           const processed = await processImageExifAndSha256(file);
           setPreviewUrl(processed.dataUrl);
           setBase64Image(processed.base64Data);
@@ -379,6 +459,14 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
 
       const embRes = embSettled.status === 'fulfilled' ? embSettled.value : null;
 
+      if (hasImageInput && Array.isArray(recogData.detectedObjects) && recogData.detectedObjects.length > 0) {
+        setDetectedBoxes(recogData.detectedObjects);
+        setActiveBoxIndex(0);
+      }
+      if (hasImageInput && recogData.visualDescription) {
+        setVisualDescription(String(recogData.visualDescription));
+      }
+
       const virtualItem: LostFoundItem = {
         id: tempId,
         type: roleMode,
@@ -396,6 +484,17 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         eventTime,
         conditionText: '正常',
         keywords: extractedKeywords,
+        bbox:
+          Array.isArray(recogData.bbox) && recogData.bbox.length === 4
+            ? (recogData.bbox as [number, number, number, number])
+            : detectedBoxes[activeBoxIndex]?.bbox,
+        detectedObjects:
+          Array.isArray(recogData.detectedObjects) && recogData.detectedObjects.length > 0
+            ? recogData.detectedObjects
+            : detectedBoxes.length > 0
+            ? detectedBoxes
+            : undefined,
+        visualDescription: recogData.visualDescription || visualDescription || undefined,
         imageUrl: previewUrl,
         imageSha256: sha,
         embeddingId: embRes?.embedding?.id,
@@ -567,7 +666,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
 
       const timeoutGuardPromise = new Promise<never>((_, reject) => {
         publishTimeoutHandle = setTimeout(() => {
-          reject(new Error('发布请求响应超时（>20秒），请点击重试发布（已自动开启防重复创建保护）'));
+          reject(new Error('发布请求超时，请点击重试'));
         }, 20000);
       });
 
@@ -590,15 +689,13 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
             寻找失物 · 归还拾物
           </h1>
           <p className="text-xs text-slate-500">
-            上传物品信息后先自动为您查找相似帖子，未找到可直接发布
+            快速发布校园寻物与招领信息
           </p>
         </div>
 
-        {/* Bottom Option Cards Area (Modeled after Xianyu's publish chooser screenshot) */}
+        {/* Bottom Option Cards Area */}
         <div className="space-y-5 mt-auto">
-          <div className="space-y-2.5">
-            <div className="text-sm font-extrabold text-slate-900 px-0.5">请选择您要办理的事项</div>
-
+          <div className="space-y-3">
             {/* Option 1: 我东西丢了 */}
             <button
               type="button"
@@ -620,7 +717,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
               <div className="min-w-0 flex-1">
                 <div className="text-base font-extrabold text-slate-900">我东西丢了</div>
                 <div className="text-xs text-slate-600 mt-0.5">
-                  自动在拾物中寻找 · 支持添加悬赏金额发布寻物帖
+                  寻物启事 · 支持悬赏酬谢
                 </div>
               </div>
             </button>
@@ -646,7 +743,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
               <div className="min-w-0 flex-1">
                 <div className="text-base font-extrabold text-slate-900">我捡到东西了</div>
                 <div className="text-xs text-slate-600 mt-0.5">
-                  自动匹配焦急寻找的失主 · 或一键发布拾物招领帖
+                  拾物招领 · 快速联系失主
                 </div>
               </div>
             </button>
@@ -736,40 +833,139 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
             className="hidden"
           />
 
-          {/* Single Image Upload Area -> Clicking opens prompt to pick from gallery or open camera */}
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-dashed border-slate-300 flex items-center justify-between gap-3">
-            {previewUrl ? (
-              <div className="flex items-center gap-3 min-w-0 flex-1">
-                <img
-                  src={previewUrl}
-                  alt="物品图片"
-                  className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-bold text-slate-800">物品图片已添加</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    系统将自动识别图中物品外观以帮助寻找匹配
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="text-xs text-slate-600">
-                <div className="font-bold text-slate-800">添加物品照片</div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  支持上传相册图片或直接拍照，更易找回物品
-                </div>
-              </div>
-            )}
+          {/* Single Image Upload Area with Live Zero-Shot Visual Object Detection Overlay */}
+          {previewUrl ? (
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 overflow-hidden">
+              <div className="bg-slate-950/95 flex items-center justify-center p-2.5">
+                <div className="relative inline-block max-w-full leading-none">
+                  <img
+                    src={previewUrl}
+                    alt="物品图片"
+                    className="block max-w-full max-h-60 w-auto h-auto rounded-lg select-none"
+                  />
 
-            <button
-              type="button"
-              onClick={() => setShowImageSourcePrompt(true)}
-              className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-800 flex items-center gap-1.5 cursor-pointer shrink-0 shadow-2xs"
-            >
-              <Upload className="w-3.5 h-3.5 text-[#FF6B2C]" />
-              <span>{previewUrl ? '更换图片' : '上传图片'}</span>
-            </button>
-          </div>
+                  {!recognizingImage &&
+                    detectedBoxes.map((box, idx) => {
+                      const [x1, y1, x2, y2] = box.bbox;
+                      if (x2 <= x1 || y2 <= y1) return null;
+                      const isActive = idx === activeBoxIndex;
+                      const placeLabelInside = y1 < 90;
+                      return (
+                        <button
+                          key={`${box.rawModelClass}_${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setActiveBoxIndex(idx);
+                            applyDetectedObjectToForm(box, true);
+                          }}
+                          style={{
+                            left: `${x1 / 10}%`,
+                            top: `${y1 / 10}%`,
+                            width: `${(x2 - x1) / 10}%`,
+                            height: `${(y2 - y1) / 10}%`,
+                          }}
+                          className={`absolute rounded-md transition-all cursor-pointer text-left ${
+                            isActive
+                              ? 'border-2 border-[#FF6B2C] bg-[#FF6B2C]/12 shadow-[0_0_0_1px_rgba(255,255,255,0.45)] z-20'
+                              : 'border-[1.5px] border-sky-400/90 bg-sky-400/10 hover:bg-sky-400/20 z-10'
+                          }`}
+                          title={`${box.label} (${Math.round(box.confidence * 100)}%)`}
+                        >
+                          <span
+                            className={`absolute left-0 ${
+                              placeLabelInside ? 'top-0 rounded-br-md' : '-top-5 rounded-t-md'
+                            } px-1.5 py-0.5 text-[10px] font-bold leading-tight whitespace-nowrap text-white shadow-xs ${
+                              isActive ? 'bg-[#FF6B2C]' : 'bg-sky-600/95'
+                            }`}
+                          >
+                            {box.label} {Math.round(box.confidence * 100)}%
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                  {recognizingImage && (
+                    <div className="absolute inset-0 bg-slate-950/45 backdrop-blur-[1px] rounded-lg flex items-center justify-center">
+                      <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 text-white text-xs font-semibold flex items-center gap-2 border border-white/15">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF6B2C]" />
+                        <span>正在识别物品特征...</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="px-3.5 py-2.5 bg-white border-t border-slate-200/80 flex items-center justify-between gap-2.5">
+                <div className="min-w-0 flex-1">
+                  {recognizingImage ? (
+                    <div className="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
+                      <ScanSearch className="w-3.5 h-3.5 text-[#FF6B2C] shrink-0" />
+                      <span className="truncate">正在定位画面主体并提取特征</span>
+                    </div>
+                  ) : detectedBoxes.length > 0 ? (
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5 truncate">
+                        <ScanSearch className="w-3.5 h-3.5 text-[#FF6B2C] shrink-0" />
+                        <span className="truncate">
+                          已定位：{detectedBoxes[activeBoxIndex]?.label || detectedBoxes[0].label}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {detectedBoxes.length > 1
+                          ? `共识别 ${detectedBoxes.length} 个物品，点击画面框选可切换主体`
+                          : visualDescription || '已自动关联物品分类与外观特征'}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-xs font-bold text-slate-800">已添加照片</div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!recognizingImage &&
+                    ((suggestedTitle && title.trim() !== suggestedTitle) ||
+                      (visualDescription && description.trim() !== visualDescription)) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (suggestedTitle) setTitle(suggestedTitle);
+                          if (visualDescription) setDescription(visualDescription);
+                        }}
+                        className="px-2.5 py-2 rounded-xl bg-orange-50 hover:bg-orange-100 border border-orange-200 text-[11px] font-bold text-[#FF5000] cursor-pointer"
+                      >
+                        填入识别信息
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => setShowImageSourcePrompt(true)}
+                    className="px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-800 flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#FF6B2C]" />
+                    <span>更换图片</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-dashed border-slate-300 flex items-center justify-between gap-3">
+              <div className="text-xs text-slate-600">
+                <div className="font-bold text-slate-800">物品照片</div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  上传照片后自动定位物品并填充特征
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowImageSourcePrompt(true)}
+                className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-xs font-bold text-slate-800 flex items-center gap-1.5 cursor-pointer shrink-0 shadow-2xs"
+              >
+                <Upload className="w-3.5 h-3.5 text-[#FF6B2C]" />
+                <span>上传图片</span>
+              </button>
+            </div>
+          )}
 
           {/* Basic Item Fields */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -952,8 +1148,8 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
               onChange={(e) => setVerificationQuestion(e.target.value)}
               placeholder={
                 roleMode === 'lost'
-                  ? '选填，如：电脑外壳贴纸是什么图案？（用于核实拾主手中的实物）'
-                  : '选填，如：请说出校园卡尾号或钥匙扣挂件？（防止冒领）'
+                  ? '选填，如：外壳贴纸图案'
+                  : '选填，如：证件尾号或钥匙扣挂件'
               }
               className="w-full px-3 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-[#FF6B2C]"
             />
@@ -1030,12 +1226,9 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
           </div>
 
           {candidateResults.length === 0 ? (
-            <div className="py-6 text-center space-y-1.5">
+            <div className="py-6 text-center">
               <div className="text-xs font-bold text-slate-700">
-                暂时没有找到相似的{roleMode === 'lost' ? '拾物' : '失物'}帖子
-              </div>
-              <div className="text-[11px] text-slate-500">
-                点击下方按钮发布帖子，后续有人上传匹配物品时会在「消息」中第一时间通知您
+                暂未找到相似的{roleMode === 'lost' ? '拾物' : '失物'}帖子
               </div>
             </div>
           ) : (
@@ -1138,7 +1331,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
             className="bg-white w-full max-w-sm rounded-t-3xl sm:rounded-3xl p-4 space-y-2.5 shadow-2xl"
           >
             <div className="text-center py-1 text-xs font-bold text-slate-500">
-              请选择添加图片方式
+              添加照片
             </div>
 
             <button

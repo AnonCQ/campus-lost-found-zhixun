@@ -380,13 +380,10 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
 
       {/* Claim Cards List */}
       {visibleClaims.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 rounded-3xl py-14 px-4 text-center space-y-2 border border-slate-200/75 dark:border-slate-800">
-          <div className="text-xs font-bold text-slate-600 dark:text-slate-300">
-            暂无相关认领或归还记录
+        <div className="bg-white dark:bg-slate-900 rounded-3xl py-14 px-4 text-center border border-slate-200/75 dark:border-slate-800">
+          <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
+            暂无认领或归还记录
           </div>
-          <p className="text-[11px] text-slate-400">
-            在首页物品详情页或点击右上角「认领 / 归还」提交特征核对后，可在此查看进度与交接凭证
-          </p>
         </div>
       ) : (
         <div className="space-y-3">
@@ -556,7 +553,7 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
                   ) : (
                     <div className="px-3.5 py-2.5 rounded-2xl bg-orange-50/80 dark:bg-orange-950/40 border border-orange-200/70 dark:border-orange-900/60 flex items-center gap-2 text-xs text-[#FF5000] dark:text-orange-300 font-semibold">
                       <Clock className="w-4 h-4 shrink-0" />
-                      <span>特征核验信息已提交，待管理员审核通过后为失主签发当面交接凭证</span>
+                      <span>等待审核通过后发放交接凭证</span>
                     </div>
                   ))}
 
@@ -607,18 +604,15 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
                           <div className="space-y-1.5">
                             <div className="flex items-center gap-1.5 text-xs text-amber-300 font-bold">
                               <QrCode className="w-4 h-4" />
-                              <span>线下当面交接凭证（失主专属）</span>
+                              <span>当面交接凭证</span>
                             </div>
-                            <div className="text-[11px] text-slate-400">6 位交接核验码</div>
+                            <div className="text-[11px] text-slate-400">6 位交接码</div>
                             <div
                               data-testid={`loser-handover-code-${claim.id}`}
                               className="text-3xl font-mono font-black tracking-widest text-white tabular-nums"
                             >
                               {claim.handoverCode}
                             </div>
-                            <p className="text-[11px] text-slate-400 leading-snug pt-0.5">
-                              请当面查验实物无误后，向拾主或值班老师出示此交接码完成核销
-                            </p>
                           </div>
 
                           <div className="shrink-0 flex flex-col items-center bg-white p-2 rounded-2xl">
@@ -631,9 +625,7 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
 
                         <div className="pt-2.5 border-t border-slate-800 flex items-center gap-2 text-xs text-amber-300/90 font-medium">
                           <CheckCircle2 className="w-4 h-4 shrink-0" />
-                          <span>
-                            安全提示：切勿在私信中提前发送交接码；对方核销后将同步完成归还与赏金结算
-                          </span>
+                          <span>当面查验无误后出示核销，请勿提前泄露</span>
                         </div>
                       </>
                     ) : canVerifyHandover ? (
@@ -642,10 +634,10 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
                         <div className="space-y-1">
                           <div className="flex items-center gap-1.5 text-xs text-amber-300 font-bold">
                             <KeyRound className="w-4 h-4" />
-                            <span>线下当面交接核销（持有人 / 管理员核验端）</span>
+                            <span>交接核销</span>
                           </div>
                           <p className="text-[11px] text-slate-300 leading-relaxed">
-                            请在线下当面交付实物时，请失主出示其手机上的 6 位交接核验码并输入下方完成核销：
+                            输入失主出示的 6 位交接码完成归还
                           </p>
                         </div>
 
@@ -694,8 +686,7 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
                     <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/70 flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300 font-bold">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                       <span>
-                        已完成线下当面交接核销，物品已确认归还失主
-                        {handoverSuccess[claim.id] ? '（已同步更新关联帖与赏金账单）' : ''}
+                        {handoverSuccess[claim.id] ? '交接核销成功，物品已归还' : '已完成当面交接归还'}
                       </span>
                     </div>
 
@@ -704,7 +695,7 @@ export const ClaimsAndMessagesView: React.FC<ClaimsAndMessagesViewProps> = ({
                         {alreadyReviewedByMe ? (
                           <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                             <Star className="w-3.5 h-3.5 fill-current" />
-                            <span>您已完成本次交接互评，评价已计入对方个人主页信用档案</span>
+                            <span>已完成本次交接评价</span>
                           </div>
                         ) : (
                           <>

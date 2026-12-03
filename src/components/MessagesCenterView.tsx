@@ -458,7 +458,7 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
             <ChevronLeft className="w-4 h-4" />
             <span>返回消息中心</span>
           </button>
-          <div className="text-sm font-extrabold text-slate-900">智能匹配提醒</div>
+          <div className="text-sm font-extrabold text-slate-900">匹配提醒</div>
           <div className="w-16" />
         </div>
 
@@ -478,16 +478,15 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
               </div>
               <div>
                 <div className="text-xs font-extrabold text-slate-900">
-                  系统发现高匹配度{matchedItem.type === 'found' ? '拾物帖' : '失物帖'}
+                  发现高度相似的{matchedItem.type === 'found' ? '拾物帖' : '失物帖'}
                 </div>
                 <div className="text-[11px] text-emerald-600 font-semibold">
-                  匹配得分：{match.totalScore.toFixed(0)}% · 建议尽快核对
+                  匹配度 {match.totalScore.toFixed(0)}%
                 </div>
               </div>
             </div>
 
             <p className="text-xs text-slate-700 leading-relaxed bg-orange-50/60 p-3 rounded-2xl border border-orange-100">
-              系统检测到有同学新发布的
               <strong>
                 {matchedItem.type === 'found' ? '拾物招领' : '失物求助'}《{matchedItem.title}》
               </strong>
@@ -495,7 +494,7 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
               <strong>
                 {myItem.type === 'lost' ? '失物' : '拾物'}《{myItem.title}》
               </strong>
-              特征高度吻合，已为您附上该帖子：
+              特征高度吻合
             </p>
 
             {/* Attached Matched Post Card (附上该帖子) */}
@@ -581,14 +580,14 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
               </div>
             </div>
 
-            {/* [P2-1] Match Feedback Loop: Confirm Accurate Match or Exclude False Positive */}
+            {/* Match Feedback Loop */}
             <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2">
               <div className="flex items-center justify-between text-[11px] text-slate-600">
-                <span className="font-bold text-slate-800">智能匹配准确度反馈</span>
+                <span className="font-bold text-slate-800">是否为同一物品？</span>
                 {match.status === 'confirmed' && (
                   <span className="text-emerald-600 font-bold flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>已标记为吻合线索</span>
+                    <span>已确认</span>
                   </span>
                 )}
               </div>
@@ -602,10 +601,10 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
                   <ThumbsUp className="w-3.5 h-3.5" />
                   <span>
                     {match.status === 'confirmed'
-                      ? '已确认吻合'
+                      ? '已确认'
                       : submittingMatchFeedback === 'confirm'
-                      ? '记录中...'
-                      : '标记线索吻合'}
+                      ? '处理中...'
+                      : '是同一件'}
                   </span>
                 </button>
                 <button
@@ -616,7 +615,7 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
                 >
                   <Ban className="w-3.5 h-3.5" />
                   <span>
-                    {submittingMatchFeedback === 'exclude' ? '移除中...' : '排除误报（非同一件）'}
+                    {submittingMatchFeedback === 'exclude' ? '移除中...' : '不是同一件'}
                   </span>
                 </button>
               </div>
@@ -746,10 +745,7 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
           {activeThread.messages.length === 0 ? (
             <div className="py-12 text-center space-y-2">
               <MessageCircle className="w-8 h-8 text-slate-300 mx-auto" />
-              <div className="text-xs font-medium text-slate-600">暂无对话消息</div>
-              <div className="text-[11px] text-slate-400">
-                点击下方快捷短语或输入文字即可联系 {counterpartyName}
-              </div>
+              <div className="text-xs font-medium text-slate-500">暂无对话消息</div>
             </div>
           ) : (
             activeThread.messages.map((msg) => {
@@ -903,24 +899,20 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
         </div>
       </div>
 
-      {/* 2. Warm Orange Notification Permission Banner (参考截图) */}
-      {showNotifyBanner && (
+      {/* 2. Notification Permission Strip (shown only when disabled) */}
+      {showNotifyBanner && !notifyEnabled && (
         <div className="px-4 py-2.5 bg-[#FFF5EE] flex items-center justify-between gap-2">
           <span className="text-xs font-medium text-[#FF6B2C] truncate">
-            {notifyEnabled
-              ? '已开启实时消息与匹配提醒，有新线索将第一时间通知您'
-              : '为避免错过重要通知，请点击开启消息提醒'}
+            消息通知已关闭
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            {!notifyEnabled && (
-              <button
-                type="button"
-                onClick={() => void handleTogglePushNotify(true)}
-                className="px-2.5 py-0.5 rounded-full border border-[#FF6B2C]/70 text-[#FF6B2C] text-[11px] font-medium bg-white/80 cursor-pointer"
-              >
-                去开启
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => void handleTogglePushNotify(true)}
+              className="px-2.5 py-0.5 rounded-full border border-[#FF6B2C]/70 text-[#FF6B2C] text-[11px] font-medium bg-white/80 cursor-pointer"
+            >
+              开启
+            </button>
             <button
               type="button"
               onClick={() => setShowNotifyBanner(false)}
@@ -1138,18 +1130,14 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
           </div>
         )}
 
-        {/* C. Private Message Conversation Rows (Participant-Only, Counterparty Avatar + Nickname) */}
         {showChatSection &&
           (activeCategory === 'chat' || activeCategory === 'bounty') &&
           displayedThreads.length === 0 && (
             <div className="py-10 text-center space-y-1.5">
               <MessageCircle className="w-7 h-7 text-slate-300 mx-auto" />
               <div className="text-xs font-semibold text-slate-500">
-                {activeCategory === 'bounty' ? '暂无参与的悬赏对话' : '暂无参与的私信对话'}
+                {activeCategory === 'bounty' ? '暂无悬赏对话' : '暂无私信对话'}
               </div>
-              <p className="text-[11px] text-slate-400">
-                在首页帖子详情点击「给发布者发私信」即可发起 1 对 1 沟通
-              </p>
             </div>
           )}
 
