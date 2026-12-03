@@ -295,7 +295,14 @@ def _tool_draft_publish_form(
 def _tool_get_user_status(
     db: Session, current_user: Dict[str, Any]
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    uid = str(current_user.get("uid") or "")
+    uid = str(current_user.get("uid") or "").strip()
+    if not uid or uid == "guest":
+        return {
+            "authenticated": False,
+            "message": "当前为访客浏览模式，请先登录校园账号后再查看个人发帖、认领进度与钱包余额。",
+            "myPostsCount": 0,
+            "myClaimsCount": 0,
+        }, []
     user_row = db.get(UserModel, uid)
     user_dict = user_row.to_dict() if user_row else current_user
 

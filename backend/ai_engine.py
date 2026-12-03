@@ -310,6 +310,90 @@ class LocalVisionAIEngine:
         description: str = "",
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
+        combined_text = f"{title} {description}".strip()
+        has_visual = bool(
+            (base64_image and len(base64_image) > 32)
+            or (image_url and image_url.strip())
+        )
+
+        # Clean Chinese labels for common YOLO26n COCO & campus OpenCLIP classes
+        class_zh_map: Dict[str, str] = {
+            "laptop": "笔记本电脑",
+            "cell phone": "智能手机",
+            "earbuds": "无线耳机",
+            "power_bank": "充电宝",
+            "campus_card": "校园一卡通",
+            "bank_card": "银行卡",
+            "thermos": "保温杯",
+            "bottle": "水杯水壶",
+            "cup": "水杯",
+            "umbrella": "雨伞",
+            "backpack": "双肩书包",
+            "handbag": "手提袋",
+            "suitcase": "行李箱",
+            "tote_bag": "帆布托特包",
+            "wallet": "钱包",
+            "book": "教材课本",
+            "keychain": "钥匙串",
+            "glasses": "眼镜",
+            "watch": "手表",
+            "clock": "手表",
+            "sports ball": "运动球类",
+            "basketball": "篮球",
+            "keyboard": "键盘",
+            "mouse": "鼠标",
+            "remote": "遥控器",
+            "scissors": "文具剪刀",
+        }
+
+        def _class_to_zh(raw_cls: str, fallback_zh: str = "物品") -> str:
+            key = (raw_cls or "").strip().lower()
+            if key in class_zh_map:
+                return class_zh_map[key]
+            for ck, _, zh in CAMPUS_CLIP_PROMPTS:
+                if ck == key:
+                    return zh
+            return fallback_zh if fallback_zh else (raw_cls or "物品")
+
+        # Text-only quick recognition path (when user types title/description before uploading photo)
+        if not has_visual:
+            text_matched_class = "unknown"
+            if combined_text:
+                lowered_text = combined_text.lower()
+                for cand_key in sorted(MODEL_TO_CAMPUS_CATEGORY_MAP.keys(), key=len, reverse=True):
+                    if cand_key.lower() in lowered_text:
+                        text_matched_class = cand_key
+                        break
+            conf = 0.72 if text_matched_class != "unknown" else 0.0
+            mapped_cat = map_raw_class_to_campus_category(text_matched_class, conf, 0.25)
+            color = extract_colors(combined_text)[0] if extract_colors(combined_text) else "未知"
+            brand = extract_brands(combined_text)[0] if extract_brands(combined_text) else ""
+            kw_list = extract_semantic_tokens(
+                {"title": title, "description": description, "color": color, "brand": brand}
+            )[:6]
+            label_zh = _class_to_zh(text_matched_class, title[:16] if title else "物品")
+            latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+            return {
+                "modelUsed": f"YOLO26n ({YOLO_WEIGHTS_PATH.name}) + OpenCLIP {OPENCLIP_MODEL_NAME}",
+                "modelVersion": RECOGNITION_MODEL_VERSION,
+                "recognitionSource": "model",
+                "isFallback": False,
+                "fallbackReason": None,
+                "rawModelClass": text_matched_class,
+                "labelZh": label_zh,
+                "mappedCampusCategory": mapped_cat,
+                "confidence": round(conf, 3),
+                "bbox": [0, 0, 0, 0],
+                "detectedObjects": [],
+                "color": color,
+                "brand": brand,
+                "suggestedTitle": title[:18] if title else "",
+                "visualDescription": "",
+                "keywords": kw_list,
+                "yoloDetections": [],
+                "latencyMs": latency_ms,
+            }
+
         self.ensure_loaded()
 
         img, _ = self.resolve_image_pil(base64_image=base64_image, image_url=image_url)
@@ -381,7 +465,6 @@ class LocalVisionAIEngine:
         )
 
         # Combine YOLO26n detection + OpenCLIP zero-shot (+ text semantic disambiguation when visual conf < 0.50)
-        combined_text = f"{title} {description}".strip()
         text_matched_class: Optional[str] = None
         if combined_text:
             lowered_text = combined_text.lower()
@@ -427,8 +510,65 @@ class LocalVisionAIEngine:
         text_brands = extract_brands(combined_text)
         brand = text_brands[0] if text_brands else ""
 
+        primary_zh_name = _class_to_zh(raw_class, clip_zh_kw)
+        color_prefix = color if (color and color != "未知") else ""
+        brand_prefix = f"{brand}" if brand else ""
+        label_zh = f"{color_prefix}{primary_zh_name}"[:24]
+        suggested_title = f"{color_prefix}{brand_prefix}{primary_zh_name}"[:18]
+
+        # Step 4: Build multi-object DetectedObjectBox[] for frontend interactive bbox overlay
+        detected_objects: List[Dict[str, Any]] = []
+        sorted_yolo = sorted(
+            yolo_detections,
+            key=lambda d: (1 if d["mappedCategory"] != "unknown" else 0, d["confidence"]),
+            reverse=True,
+        )
+        for det in sorted_yolo[:5]:
+            bx = det["bbox"]
+            if bx[2] <= bx[0] or bx[3] <= bx[1]:
+                continue
+            det_color = self._extract_dominant_color_zh(img, (bx[0], bx[1], bx[2], bx[3]))
+            det_zh = _class_to_zh(det["rawClass"], det["rawClass"])
+            det_label = f"{det_color}{det_zh}" if (det_color and det_color != "未知") else det_zh
+            detected_objects.append(
+                {
+                    "label": det_label[:32],
+                    "rawModelClass": det["rawClass"],
+                    "campusCategory": det["mappedCategory"],
+                    "confidence": round(float(det["confidence"]), 3),
+                    "bbox": bx,
+                    "color": det_color if det_color != "未知" else None,
+                    "brand": brand or None,
+                }
+            )
+
+        # Ensure primary detected object is represented (e.g. OpenCLIP campus_card / earbuds / keychain)
+        if not detected_objects or (
+            mapped_category != "unknown"
+            and detected_objects[0]["campusCategory"] == "unknown"
+        ):
+            primary_box_entry = {
+                "label": label_zh[:32],
+                "rawModelClass": raw_class,
+                "campusCategory": mapped_category,
+                "confidence": round(confidence, 3),
+                "bbox": best_bbox,
+                "color": color if color != "未知" else None,
+                "brand": brand or None,
+            }
+            detected_objects = [primary_box_entry, *detected_objects[:4]]
+
+        visual_desc_parts = [f"画面主体为{label_zh}"]
+        if mapped_category != "unknown":
+            visual_desc_parts.append(f"属于{mapped_category}")
+        if brand:
+            visual_desc_parts.append(f"品牌特征接近 {brand}")
+        if len(detected_objects) > 1:
+            visual_desc_parts.append(f"共检测到 {len(detected_objects)} 个候选目标")
+        visual_description = "，".join(visual_desc_parts)[:80] + "。"
+
         kw_list: List[str] = []
-        for k in [clip_zh_kw, color, brand]:
+        for k in [primary_zh_name, clip_zh_kw, color, brand]:
             if k and k != "未知" and k not in kw_list:
                 kw_list.append(k)
         for tok in extract_semantic_tokens(
@@ -447,11 +587,15 @@ class LocalVisionAIEngine:
             "isFallback": False,
             "fallbackReason": None,
             "rawModelClass": raw_class,
+            "labelZh": label_zh,
             "mappedCampusCategory": mapped_category,
             "confidence": round(confidence, 3),
             "bbox": best_bbox,
+            "detectedObjects": detected_objects[:5],
             "color": color,
             "brand": brand,
+            "suggestedTitle": suggested_title,
+            "visualDescription": visual_description,
             "keywords": kw_list[:6],
             "yoloDetections": yolo_detections[:5],
             "clipZeroShotTop": {

@@ -10,21 +10,21 @@
  * Never fabricates numbers; all metrics are computed live from actual engine execution.
  */
 
-import { EVALUATION_DATASETS, EvalDataset, EvalPair } from '../data/evaluationDatasets';
+import { EVALUATION_DATASETS, type EvalDataset, type EvalPair } from '../data/evaluationDatasets.ts';
 import {
-  CampusCategory,
+  type CampusCategory,
   DEFAULT_MATCHING_CONFIG,
-  LostFoundItem,
-  MatchingWeightsConfig,
+  type LostFoundItem,
+  type MatchingWeightsConfig,
   mapRawClassToCampusCategory,
-  RecallSource,
-} from '../types/models';
+  type RecallSource,
+} from '../types/models.ts';
 import {
   areCategoriesSameFamily,
   cosineSimilarity,
   evaluateCandidatePair,
   extractSemanticTokens,
-} from './matchingEngine';
+} from './matchingEngine.ts';
 
 /**
  * Evaluation Honesty Note (Requirement 5):
