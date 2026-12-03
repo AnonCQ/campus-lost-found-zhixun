@@ -1,14 +1,7 @@
 /**
- * 智寻校园 AI 寻物助手 (RAG + Tool-Calling LLM Agent Drawer)
+ * 智寻小助手抽屉组件
  *
- * Features:
- * - Multi-turn natural language dialogue powered by FastAPI /api/agent/chat
- *   (Google Gemini 3.5 Flash / OpenAI-compatible Function Calling + Local Tool Fallback)
- * - Live Hybrid RAG (TF-IDF Campus Knowledge Base + OpenCLIP Cross-Modal Visual Retrieval)
- * - Transparent Tool-Call Traces (shows exact tools invoked and latency)
- * - Expandable RAG Citation Cards (shows retrieved policy chunk, source, & cosine score)
- * - Clickable Recommended Item Cards (jumps straight to Item Detail Drawer)
- * - Structured Publish Draft Card + 1-Click "一键填入发布页" button
+ * 提供校园失物招领指南查询、相似物品查找、快速起草发布内容以及个人进度查询。
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -17,14 +10,13 @@ import {
   Sparkles,
   Send,
   X,
-  Wrench,
   BookOpen,
   MapPin,
   ChevronRight,
   FilePlus2,
   Loader2,
   Trash2,
-  Cpu,
+  AlertCircle,
 } from 'lucide-react';
 import { CampusCategory, CampusLocationArea, LostFoundItem, UserProfile } from '../types/models';
 import { ResilientItemImage } from './QrCodeSvg';
@@ -42,12 +34,6 @@ export interface AgentPublishDraft {
   verificationQuestion?: string;
 }
 
-interface ToolTrace {
-  tool: string;
-  summary: string;
-  latencyMs: number;
-}
-
 interface RagSource {
   id: string;
   category: string;
@@ -55,17 +41,13 @@ interface RagSource {
   source: string;
   content: string;
   score: number;
-  retrievalMethod?: string;
 }
 
 interface ChatTurn {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  model?: string;
-  provider?: string;
-  latencyMs?: number;
-  toolTraces?: ToolTrace[];
+  isError?: boolean;
   ragSources?: RagSource[];
   recommendedItems?: LostFoundItem[];
   publishDraft?: AgentPublishDraft | null;
@@ -74,36 +56,43 @@ interface ChatTurn {
 interface AiAgentDrawerProps {
   isOpen: boolean;
   onClose: () => void;
-  currentUser: UserProfile;
+  currentUser: UserProfile | null;
   onOpenItemDetail: (item: LostFoundItem) => void;
   onApplyPublishDraft: (draft: AgentPublishDraft) => void;
 }
 
+const WELCOME_TURN: ChatTurn = {
+  id: 'welcome',
+  role: 'assistant',
+  content:
+    '你好，我是智寻小助手。\n\n可以随时告诉我你丢了或捡到了什么，也可以直接问我校园卡挂失、暂存点位置、认领交接或悬赏相关问题。',
+};
+
 const QUICK_PROMPTS = [
   {
-    label: '一卡通丢了怎么挂失补办？',
-    badge: 'RAG 知识库',
-    text: '我的校园一卡通在食堂丢了，应该怎么挂失和补办？各楼宇有暂存点吗？',
+    label: '一卡通丢了怎么挂失？',
+    badge: '挂失指南',
+    text: '我的校园一卡通在食堂丢了，怎么挂失和补办？各楼宇有暂存点吗？',
   },
   {
-    label: '帮找图书馆银色电脑线索',
-    badge: '智能匹配',
-    text: '我在图书馆四楼丢了一台银色苹果 MacBook Pro，外壳有贴纸，帮我匹配一下有没有人捡到？',
+    label: '找图书馆的银色电脑',
+    badge: '找线索',
+    text: '我在图书馆四楼丢了一台银色 MacBook Pro，外壳有贴纸，帮我看看有没有人捡到？',
   },
   {
-    label: '帮我起草一条丢耳机寻物帖',
-    badge: '智能拟稿',
-    text: '帮我起草一条寻物启事：今天下午在三教201丢了一个白色 AirPods Pro 耳机充电盒，愿意悬赏20元。',
+    label: '帮写一条丢耳机寻物帖',
+    badge: '快速发帖',
+    text: '帮我写一条寻物帖：今天下午在三教201丢了一个白色 AirPods Pro 耳机充电盒，愿意悬赏20元。',
   },
   {
-    label: '查询我的认领与交接进度',
-    badge: '账号工具',
-    text: '帮我查一下我当前的发帖、认领审核进度和钱包余额。',
+    label: '查我的认领与余额',
+    badge: '我的进度',
+    text: '帮我查一下我目前的发帖、认领进度和钱包余额。',
   },
   {
-    label: '学校哪里最容易丢东西？',
-    badge: '数据统计',
-    text: '统计一下学校目前哪些区域最容易丢东西？系统用了什么视觉模型？',
+    label: '校内哪些地方最常丢东西？',
+    badge: '热门地点',
+    text: '看看学校目前哪些地方最容易丢东西？',
   },
 ];
 
@@ -114,39 +103,11 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
   onOpenItemDetail,
   onApplyPublishDraft,
 }) => {
-  const [agentMeta, setAgentMeta] = useState<{
-    provider: string;
-    model: string;
-    ragDocumentsCount: number;
-  } | null>(null);
-  const [turns, setTurns] = useState<ChatTurn[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      content:
-        '你好！我是「智寻校园」AI 寻物助手（RAG + Agent 工具调用）。\n\n我可以帮你：\n1. 📚 检索校园失物招领规章、挂失补办与各楼宇暂存点（RAG 知识库）\n2. 🔍 按口语描述调用 7 维匹配 + OpenCLIP 跨模态引擎检索疑似线索\n3. ✍️ 一键起草失物/拾物表单并自动填入发布页\n4. 📋 查询你的认领审核进度、交接码状态与全校统计数据',
-    },
-  ]);
+  const [turns, setTurns] = useState<ChatTurn[]>([WELCOME_TURN]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [expandedRagIds, setExpandedRagIds] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    fetch('/api/agent/status')
-      .then((r) => r.json())
-      .then((d) => {
-        if (d?.ok) {
-          setAgentMeta({
-            provider: d.provider,
-            model: d.model,
-            ragDocumentsCount: d.ragDocumentsCount || 10,
-          });
-        }
-      })
-      .catch(() => {});
-  }, [isOpen]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -156,63 +117,78 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
 
   if (!isOpen) return null;
 
-  const sendMessage = async (textOverride?: string) => {
-    const cleanText = (textOverride ?? input).trim();
-    if (!cleanText || sending) return;
+  const sendMessage = async (overrideText?: string) => {
+    const text = (overrideText ?? input).trim();
+    if (!text || sending) return;
 
     const userTurn: ChatTurn = {
-      id: `u_${Date.now()}`,
+      id: `user_${Date.now()}`,
       role: 'user',
-      content: cleanText,
+      content: text,
     };
-    const nextTurns = [...turns, userTurn];
-    setTurns(nextTurns);
-    if (!textOverride) setInput('');
+    const nextHistory = [...turns.filter((t) => t.id !== 'welcome' && !t.isError), userTurn];
+    setTurns((prev) => [...prev, userTurn]);
+    if (!overrideText) setInput('');
     setSending(true);
 
     try {
-      const historyPayload = nextTurns
-        .filter((t) => t.id !== 'welcome')
-        .map((t) => ({ role: t.role, content: t.content }));
-
       const resp = await fetch('/api/agent/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          messages: historyPayload,
-          currentUser: {
-            uid: currentUser.uid,
-            displayName: currentUser.displayName,
-            role: currentUser.role,
-            email: currentUser.email,
-          },
+          messages: nextHistory.slice(-10).map((t) => ({
+            role: t.role,
+            content: t.content,
+          })),
+          currentUser: currentUser
+            ? {
+                uid: currentUser.uid,
+                displayName: currentUser.displayName,
+                role: currentUser.role,
+                walletBalance: currentUser.walletBalance,
+              }
+            : {
+                uid: 'guest',
+                displayName: '未登录访客',
+                role: 'student',
+              },
         }),
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        throw new Error(data?.detail || `服务响应错误 (${resp.status})`);
+        const errText =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : '小助手暂时忙碌，请稍后再试。';
+        setTurns((prev) => [
+          ...prev,
+          {
+            id: `err_${Date.now()}`,
+            role: 'assistant',
+            isError: true,
+            content: errText,
+          },
+        ]);
+        return;
       }
 
-      const aiTurn: ChatTurn = {
-        id: `a_${Date.now()}`,
+      const assistantTurn: ChatTurn = {
+        id: `ai_${Date.now()}`,
         role: 'assistant',
-        content: data.reply || '已完成查询。',
-        model: data.model,
-        provider: data.provider,
-        latencyMs: data.latencyMs,
-        toolTraces: data.toolTraces || [],
-        ragSources: data.ragSources || [],
-        recommendedItems: data.recommendedItems || [],
+        content: String(data.reply || '已为你整理好相关结果，请查看下方卡片。'),
+        ragSources: Array.isArray(data.ragSources) ? data.ragSources : [],
+        recommendedItems: Array.isArray(data.recommendedItems) ? data.recommendedItems : [],
         publishDraft: data.publishDraft || null,
       };
-      setTurns((prev) => [...prev, aiTurn]);
-    } catch (err) {
+      setTurns((prev) => [...prev, assistantTurn]);
+    } catch {
       setTurns((prev) => [
         ...prev,
         {
           id: `err_${Date.now()}`,
           role: 'assistant',
-          content: `请求 AI 助手时遇到问题：${err instanceof Error ? err.message : String(err)}`,
+          isError: true,
+          content: '网络连接异常，请稍后重试。',
         },
       ]);
     } finally {
@@ -221,26 +197,23 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/55 backdrop-blur-xs p-0 sm:p-4">
-      <div className="bg-[#F6F7F9] dark:bg-slate-950 w-full max-w-[460px] h-[88vh] sm:h-[82vh] rounded-t-[30px] sm:rounded-[30px] shadow-2xl border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden">
+    <div
+      className="fixed inset-0 z-[80] bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="智寻小助手"
+    >
+      <div className="bg-[#F5F6F8] dark:bg-slate-950 w-full max-w-md h-[88vh] sm:h-[82vh] rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col border border-slate-200/80 dark:border-slate-800">
         {/* Top Header */}
-        <div className="px-4 py-3.5 bg-gradient-to-r from-slate-900 via-[#0F2447] to-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 py-3 bg-gradient-to-r from-slate-900 via-[#112447] to-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-2xl bg-gradient-to-br from-[#FF6B2C] to-amber-400 flex items-center justify-center shadow-sm shrink-0">
               <Bot className="w-5 h-5 text-white" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <h3 className="text-sm font-black tracking-tight truncate">智寻 AI 寻物助手</h3>
-                <span className="px-1.5 py-0.5 rounded-md bg-white/15 text-[9px] font-bold text-amber-200 shrink-0">
-                  RAG + Agent
-                </span>
-              </div>
-              <div className="text-[10px] text-slate-300 flex items-center gap-1.5 truncate mt-0.5">
-                <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
-                <span className="truncate">
-                  {agentMeta ? `${agentMeta.model} · 知识库 ${agentMeta.ragDocumentsCount} 篇` : '连接 FastAPI Agent...'}
-                </span>
+              <div className="text-sm font-extrabold truncate">智寻小助手</div>
+              <div className="text-[11px] text-slate-300 truncate mt-0.5">
+                校园寻物 · 挂失指南
               </div>
             </div>
           </div>
@@ -248,9 +221,12 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => setTurns((prev) => prev.slice(0, 1))}
+              onClick={() => {
+                setTurns([WELCOME_TURN]);
+                setExpandedRagIds({});
+              }}
               title="清空对话"
-              className="p-2 rounded-full hover:bg-white/15 text-slate-300 hover:text-white cursor-pointer"
+              className="p-2 rounded-full hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer transition-colors"
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -258,86 +234,79 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
               type="button"
               onClick={onClose}
               title="关闭"
-              className="p-2 rounded-full hover:bg-white/15 text-slate-300 hover:text-white cursor-pointer"
+              className="p-2 rounded-full hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Message List */}
+        {/* Chat Scroll Body */}
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-3.5">
           {turns.map((turn) => {
             const isUser = turn.role === 'user';
             return (
               <div
                 key={turn.id}
-                className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} gap-2`}
+                className={`flex flex-col gap-2 ${isUser ? 'items-end' : 'items-start'}`}
               >
-                {/* Tool-Call Trace Pills */}
-                {!isUser && turn.toolTraces && turn.toolTraces.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 max-w-[92%]">
-                    {turn.toolTraces.map((tr, idx) => (
-                      <div
-                        key={`${turn.id}_tr_${idx}`}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200/70 dark:border-indigo-800 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300"
-                      >
-                        <Wrench className="w-2.5 h-2.5 shrink-0" />
-                        <span>{tr.summary}</span>
-                        <span className="font-mono opacity-70">{tr.latencyMs}ms</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Chat Bubble */}
+                {/* Message Bubble */}
                 <div
-                  className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap shadow-2xs ${
+                  className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap shadow-2xs ${
                     isUser
-                      ? 'bg-[#FF6B2C] text-white rounded-tr-sm'
-                      : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200/70 dark:border-slate-800 rounded-tl-sm'
+                      ? 'bg-slate-900 dark:bg-[#FF6B2C] text-white rounded-tr-sm'
+                      : turn.isError
+                      ? 'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded-tl-sm'
+                      : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200/80 dark:border-slate-800 rounded-tl-sm'
                   }`}
                 >
-                  {turn.content}
-                  {!isUser && turn.model && (
-                    <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-400 flex items-center justify-between gap-2 font-mono">
-                      <span>{turn.model}</span>
-                      {turn.latencyMs && <span>{turn.latencyMs}ms</span>}
+                  {turn.isError && (
+                    <div className="flex items-center gap-1.5 font-bold mb-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>暂时无法回复</span>
                     </div>
                   )}
+                  {turn.content}
                 </div>
 
-                {/* RAG Knowledge Base Citation Cards */}
+                {/* Expandable Campus Guide References */}
                 {!isUser && turn.ragSources && turn.ragSources.length > 0 && (
                   <div className="w-[92%] space-y-1.5">
-                    <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1 px-1">
-                      <BookOpen className="w-3 h-3 text-emerald-600" />
-                      <span>RAG 校园知识库引用依据 ({turn.ragSources.length})</span>
+                    <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 px-1 flex items-center gap-1">
+                      <BookOpen className="w-3 h-3" />
+                      <span>参考指南</span>
                     </div>
                     {turn.ragSources.map((src) => {
-                      const key = `${turn.id}_${src.id}`;
+                      const key = `${turn.id}_rag_${src.id}`;
                       const expanded = Boolean(expandedRagIds[key]);
                       return (
                         <div
                           key={key}
-                          onClick={() =>
-                            setExpandedRagIds((prev) => ({ ...prev, [key]: !prev[key] }))
-                          }
-                          className="p-2.5 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/70 cursor-pointer transition-colors hover:border-emerald-400"
+                          className="rounded-2xl bg-emerald-50/75 dark:bg-emerald-950/35 border border-emerald-200/80 dark:border-emerald-800/70 p-2.5 text-[11px]"
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-bold text-emerald-900 dark:text-emerald-200 truncate">
-                              [{src.category}] {src.title}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-600/15 text-emerald-800 dark:text-emerald-300 text-[10px] font-mono font-bold shrink-0">
-                              相关度 {(src.score * 100).toFixed(0)}%
-                            </span>
-                          </div>
-                          <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400 mt-0.5">
-                            来源：{src.source}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedRagIds((prev) => ({ ...prev, [key]: !prev[key] }))
+                            }
+                            className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold text-emerald-950 dark:text-emerald-200">
+                                {src.title}
+                              </div>
+                              <div className="text-[10px] text-emerald-700/90 dark:text-emerald-400 mt-0.5">
+                                {src.category} · {src.source}
+                              </div>
+                            </div>
+                            <ChevronRight
+                              className={`w-4 h-4 text-emerald-600 shrink-0 transition-transform ${
+                                expanded ? 'rotate-90' : ''
+                              }`}
+                            />
+                          </button>
                           {expanded && (
-                            <p className="text-[11px] text-slate-700 dark:text-slate-300 mt-1.5 pt-1.5 border-t border-emerald-200/70 dark:border-emerald-800/60 leading-relaxed">
+                            <p className="mt-2 pt-2 text-[11px] text-slate-700 dark:text-slate-300 border-t border-emerald-200/60 dark:border-emerald-800/60 leading-relaxed">
                               {src.content}
                             </p>
                           )}
@@ -351,7 +320,7 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
                 {!isUser && turn.recommendedItems && turn.recommendedItems.length > 0 && (
                   <div className="w-[92%] space-y-1.5">
                     <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 px-1">
-                      检索到的在库关联物品 ({turn.recommendedItems.length})
+                      相关线索 ({turn.recommendedItems.length})
                     </div>
                     {turn.recommendedItems.slice(0, 3).map((it) => (
                       <button
@@ -372,7 +341,7 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span
-                              className={`px-1.5 py-0.2 rounded text-[9px] font-bold text-white shrink-0 ${
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold text-white shrink-0 ${
                                 it.type === 'lost' ? 'bg-[#FF5000]' : 'bg-[#0066CC]'
                               }`}
                             >
@@ -393,17 +362,17 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
                   </div>
                 )}
 
-                {/* Structured Publish Draft Card + 1-Click Autofill Button */}
+                {/* Structured Publish Draft Card + Autofill Button */}
                 {!isUser && turn.publishDraft && (
                   <div className="w-[92%] p-3 rounded-2xl bg-orange-50/80 dark:bg-orange-950/40 border border-orange-200 dark:border-orange-800 space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-black text-orange-950 dark:text-orange-200 flex items-center gap-1">
                         <Sparkles className="w-3.5 h-3.5 text-[#FF5000]" />
                         <span>
-                          AI 结构化{turn.publishDraft.type === 'lost' ? '寻物' : '招领'}草稿已就绪
+                          {turn.publishDraft.type === 'lost' ? '寻物草稿已整理' : '招领草稿已整理'}
                         </span>
                       </span>
-                      <span className="px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-800 text-[10px] font-bold text-slate-700 dark:text-slate-200">
+                      <span className="px-2 py-0.5 rounded-lg bg-white/80 dark:bg-slate-800 text-[10px] font-bold text-slate-700 dark:text-slate-200 shrink-0">
                         {turn.publishDraft.campusCategory}
                       </span>
                     </div>
@@ -415,19 +384,22 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
                     </div>
                     <div className="flex flex-wrap gap-1.5 text-[10px] text-slate-600 dark:text-slate-300">
                       <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800">
-                        📍 {turn.publishDraft.locationArea}
-                        {turn.publishDraft.locationDetail ? ` · ${turn.publishDraft.locationDetail}` : ''}
+                        {turn.publishDraft.locationArea}
+                        {turn.publishDraft.locationDetail
+                          ? ` · ${turn.publishDraft.locationDetail}`
+                          : ''}
                       </span>
                       {turn.publishDraft.color && (
                         <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800">
-                          🎨 {turn.publishDraft.color}
+                          颜色：{turn.publishDraft.color}
                         </span>
                       )}
-                      {turn.publishDraft.type === 'lost' && (turn.publishDraft.rewardAmount || 0) > 0 && (
-                        <span className="px-2 py-0.5 rounded-md bg-orange-100 text-[#FF5000] font-bold">
-                          悬赏 ¥{turn.publishDraft.rewardAmount}
-                        </span>
-                      )}
+                      {turn.publishDraft.type === 'lost' &&
+                        (turn.publishDraft.rewardAmount || 0) > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-900/60 text-[#FF5000] dark:text-orange-300 font-bold">
+                            悬赏 ¥{turn.publishDraft.rewardAmount}
+                          </span>
+                        )}
                     </div>
                     <button
                       type="button"
@@ -435,10 +407,10 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
                         onApplyPublishDraft(turn.publishDraft!);
                         onClose();
                       }}
-                      className="w-full py-2 rounded-xl bg-[#FF6B2C] hover:bg-[#E85A1E] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                      className="w-full py-2.5 rounded-xl bg-[#FF6B2C] hover:bg-[#E85A1E] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
                     >
                       <FilePlus2 className="w-3.5 h-3.5" />
-                      <span>一键填入发布页并开启视觉匹配</span>
+                      <span>填入发布页</span>
                     </button>
                   </div>
                 )}
@@ -449,7 +421,7 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
           {sending && (
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2">
               <Loader2 className="w-4 h-4 animate-spin text-[#FF6B2C]" />
-              <span>AI 助手正在检索知识库并调用工具分析...</span>
+              <span>思考中...</span>
             </div>
           )}
         </div>
@@ -462,9 +434,9 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
               type="button"
               disabled={sending}
               onClick={() => sendMessage(qp.text)}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-orange-50 dark:hover:bg-slate-700 border border-slate-200/70 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-orange-50 dark:hover:bg-slate-700 border border-slate-200/70 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-50 transition-colors"
             >
-              <span className="text-[9px] px-1 py-0.2 rounded bg-[#FF6B2C]/15 text-[#FF5000] font-bold">
+              <span className="text-[9px] px-1 py-0.5 rounded bg-[#FF6B2C]/15 text-[#FF5000] font-bold">
                 {qp.badge}
               </span>
               <span>{qp.label}</span>
@@ -484,13 +456,14 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="问挂失流程、搜失物线索、或让我帮你起草帖子..."
+            placeholder="输入你想找的物品或问题..."
             className="flex-1 px-3.5 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-[#FF6B2C]/40"
           />
           <button
             type="submit"
             disabled={sending || !input.trim()}
-            className="w-10 h-10 rounded-2xl bg-[#FF6B2C] hover:bg-[#E85A1E] text-white flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-50 shadow-xs"
+            aria-label="发送消息"
+            className="w-10 h-10 rounded-2xl bg-[#FF6B2C] hover:bg-[#E85A1E] text-white flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-50 shadow-xs transition-colors"
           >
             <Send className="w-4 h-4" />
           </button>

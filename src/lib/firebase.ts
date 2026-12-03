@@ -42,7 +42,7 @@ export async function signInWithGooglePopup(): Promise<{
     photoURL?: string | null;
   };
 }> {
-  throw new Error('当前为本地 FastAPI 课程部署模式，请使用校园账号密码或顶部快捷角色登录。');
+  throw new Error('当前为本地 FastAPI 课程部署模式，请使用校园账号密码或验证码登录。');
 }
 
 export async function signOutFirebase(): Promise<void> {
@@ -165,4 +165,105 @@ export async function uploadCleanedImageToStorage(
       uploadedToCloudStorage: false,
     };
   }
+}
+
+/**
+ * Validates, EXIF-strips, center-crops into a crisp square avatar, and uploads to local FastAPI storage.
+ * If upload is unavailable, falls back to a compact JPEG Data URL (<= 58,000 chars) so persistence never truncates.
+ */
+export async function processAndUploadAvatarImage(
+  uid: string,
+  file: File
+): Promise<{ avatarUrl: string; uploadedToCloudStorage: boolean }> {
+  const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+  if (!allowedTypes.includes(file.type)) {
+    throw new Error('仅支持上传 JPG、PNG 或 WebP 格式的头像图片');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('头像图片大小不能超过 10MB');
+  }
+
+  const rawBuffer = await file.arrayBuffer();
+  const hashBuffer = await crypto.subtle.digest('SHA-256', rawBuffer);
+  const sha256 = Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  const bitmapUrl = URL.createObjectURL(file);
+  let compactDataUrl = '';
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('无法读取所选图片，请重新选择有效图片文件'));
+      el.src = bitmapUrl;
+    });
+
+    const srcW = img.width || 256;
+    const srcH = img.height || 256;
+    const cropSize = Math.min(srcW, srcH);
+    const sx = Math.floor((srcW - cropSize) / 2);
+    const sy = Math.floor((srcH - cropSize) / 2);
+
+    const renderSquare = (targetDim: number, quality: number) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = targetDim;
+      canvas.height = targetDim;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器 Canvas 不可用，无法处理头像');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetDim, targetDim);
+      ctx.drawImage(img, sx, sy, cropSize, cropSize, 0, 0, targetDim, targetDim);
+      return canvas.toDataURL('image/jpeg', quality);
+    };
+
+    const tiers: Array<{ dim: number; quality: number }> = [
+      { dim: 256, quality: 0.84 },
+      { dim: 192, quality: 0.78 },
+      { dim: 160, quality: 0.72 },
+      { dim: 128, quality: 0.65 },
+    ];
+
+    for (const tier of tiers) {
+      compactDataUrl = renderSquare(tier.dim, tier.quality);
+      if (compactDataUrl.length <= 58000) {
+        break;
+      }
+    }
+
+    if (!compactDataUrl || compactDataUrl.length > 64000) {
+      throw new Error('头像压缩后体积仍过大，请选择更简洁的图片');
+    }
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
+
+  const safeUid = (uid || 'user').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+  try {
+    const resp = await fetch('/api/uploads/image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        itemId: `avatar_${safeUid}`,
+        sha256,
+        base64Image: compactDataUrl,
+        mimeType: 'image/jpeg',
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error(`Avatar upload failed (${resp.status})`);
+    }
+    const data = await resp.json();
+    if (data?.imageUrl) {
+      return { avatarUrl: String(data.imageUrl), uploadedToCloudStorage: true };
+    }
+  } catch (err) {
+    console.warn('Local avatar upload fallback to compact Data URL:', err);
+  }
+
+  return {
+    avatarUrl: compactDataUrl,
+    uploadedToCloudStorage: false,
+  };
 }

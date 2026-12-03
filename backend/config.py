@@ -56,10 +56,33 @@ LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat").strip()
 ADMIN_WHITELIST_EMAIL = os.getenv("ADMIN_WHITELIST_EMAIL", "shx614519@gmail.com").strip()
 
 # SMTP Email OTP (optional)
-SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
-SMTP_PORT = int(os.getenv("SMTP_PORT", "465") or 465)
-SMTP_USER = os.getenv("SMTP_USER", "").strip()
-SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
+def _strip_quotes(raw: str) -> str:
+    s = (raw or "").strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1].strip()
+    return s
+
+
+def _infer_smtp_host(user_email: str) -> str:
+    lower = (user_email or "").lower()
+    if lower.endswith("@163.com"):
+        return "smtp.163.com"
+    if lower.endswith("@126.com"):
+        return "smtp.126.com"
+    if lower.endswith("@qq.com"):
+        return "smtp.qq.com"
+    return "smtp.gmail.com"
+
+
+SMTP_USER = _strip_quotes(os.getenv("SMTP_USER", ""))
+SMTP_HOST = _strip_quotes(os.getenv("SMTP_HOST", "")) or _infer_smtp_host(SMTP_USER)
+SMTP_PORT = int(_strip_quotes(os.getenv("SMTP_PORT", "465")) or 465)
+_raw_smtp_pass = _strip_quotes(os.getenv("SMTP_PASS", ""))
+SMTP_PASS = "".join(_raw_smtp_pass.split()) if "gmail.com" in SMTP_HOST.lower() else _raw_smtp_pass
+
+# SMS Verification Gateway (optional — external HTTPS provider)
+SMS_PROVIDER_URL = _strip_quotes(os.getenv("SMS_PROVIDER_URL", ""))
+SMS_API_KEY = _strip_quotes(os.getenv("SMS_API_KEY", ""))
 
 # Proxy (optional, e.g. http://127.0.0.1:7890)
 HTTP_PROXY = os.getenv("HTTP_PROXY", "").strip()

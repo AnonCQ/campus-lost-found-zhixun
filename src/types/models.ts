@@ -1,13 +1,13 @@
 /**
  * Core Domain Models, Constants, and Configurable Category Mapping
  *
- * Local Production Architecture:
- * - Object Detection: Official Ultralytics YOLO26n (yolo26n.pt) + OpenCLIP ViT-B/32 Zero-Shot
- * - Image Feature Embeddings: OpenCLIP ViT-B/32 (512D L2-normalized vectors from raw image bytes)
- * - Backend & Database: Python FastAPI + SQLAlchemy (SQLite / MySQL)
+ * LOCAL PRODUCTION ARCHITECTURE:
+ * - Object Detection: Official Ultralytics YOLO26n (yolo26n.pt) + OpenCLIP zero-shot multi-object localization
+ * - Image Embeddings: OpenCLIP ViT-B/32 (512D L2-normalized vectors)
+ * - Explainable Reasoning & RAG Agent: Gemini / OpenAI-compatible API + local fallback
  */
 
-export const GEMINI_MODEL = 'yolo26n+openclip-v1' as const;
+export const GEMINI_MODEL = 'gemini-3.5-flash' as const;
 export const EMBEDDING_MODEL_VERSION = 'openclip-vit-b-32' as const;
 export const RECOGNITION_MODEL_VERSION = 'yolo26n+openclip-v1' as const;
 export const ALGORITHM_VERSION = 'v2.4-hybrid-3way' as const;
@@ -38,9 +38,9 @@ export const CAMPUS_CATEGORIES: { value: CampusCategory; label: string; descript
 
 /**
  * P0-1(4): Configurable "Model Class -> Campus Category" Mapping Table.
- * Note: Production architecture runs Ultralytics YOLO26n official weights (yolo26n.pt)
- * using actual model.names & results.boxes. This web environment substitutes
- * Gemini Vision (gemini-4-carbon) with the exact same configurable mapping contract.
+ * Cloud vision runs Gemini Flash (gemini-4-hydrogen) zero-shot object detection
+ * returning native 0-1000 bounding boxes + open-vocabulary attributes,
+ * mapped cleanly to standardized campus categories.
  * Unrecognized classes or low confidence (< 0.45) map to 'unknown' for manual correction.
  */
 export const MODEL_TO_CAMPUS_CATEGORY_MAP: Record<string, CampusCategory> = {
@@ -269,6 +269,17 @@ export function composeCampusLocation(area: string, detail?: string): string {
   return cleanDetail ? `${cleanArea} · ${cleanDetail}` : cleanArea;
 }
 
+export interface DetectedObjectBox {
+  label: string;
+  rawModelClass: string;
+  campusCategory: CampusCategory;
+  confidence: number;
+  /** Normalized [x1, y1, x2, y2] in 0..1000 coordinates */
+  bbox: [number, number, number, number];
+  color?: string;
+  brand?: string;
+}
+
 export interface LostFoundItem {
   id: string;
   type: 'lost' | 'found';
@@ -295,6 +306,8 @@ export interface LostFoundItem {
   recognitionStatus?: RecognitionTaskStatus;
   confidence?: number;
   bbox?: [number, number, number, number];
+  detectedObjects?: DetectedObjectBox[];
+  visualDescription?: string;
   latencyMs?: number;
   modelVersion?: string;
   recognitionSource?: 'model' | 'fallback' | 'seed_demo';
@@ -335,6 +348,8 @@ export interface RecognitionTask {
   mappedCampusCategory?: CampusCategory;
   confidence?: number;
   bbox?: [number, number, number, number];
+  detectedObjects?: DetectedObjectBox[];
+  visualDescription?: string;
   extractedColor?: string;
   extractedBrand?: string;
   extractedKeywords?: string[];
@@ -442,7 +457,7 @@ export function resolveClaimRoleActors(
 
 /**
  * Maps an authenticated Firebase user (e.g., Google popup login for shx614519@gmail.com)
- * back to an existing canonical campus account by email so admin_shx614519 (张老师)
+ * back to an existing canonical campus account by email so admin_shx614519 (苏老师)
  * never splits into a second duplicate UID with empty messages/posts/wallet.
  */
 export function resolveCanonicalAuthProfile(
@@ -467,7 +482,7 @@ export function resolveCanonicalAuthProfile(
         ...baseCanonical,
         uid: seedMatch ? seedMatch.uid : baseCanonical.uid,
         email: baseCanonical.email || fbUser.email || 'user@campus.edu.cn',
-        displayName: baseCanonical.displayName || fbUser.displayName || (isAdmin ? '张老师' : '同学'),
+        displayName: baseCanonical.displayName || fbUser.displayName || (isAdmin ? '苏老师' : '同学'),
         role: isAdmin ? 'admin' : baseCanonical.role,
         avatarUrl: baseCanonical.avatarUrl || fbUser.photoURL || undefined,
         isDemoRole: false,
@@ -478,10 +493,10 @@ export function resolveCanonicalAuthProfile(
   return {
     uid: fbUser.uid,
     email: fbUser.email || 'user@campus.edu.cn',
-    displayName: fbUser.displayName || (isAdmin ? '张老师' : '校园认证用户'),
+    displayName: fbUser.displayName || (isAdmin ? '苏老师' : '校园认证用户'),
     role: isAdmin ? 'admin' : 'student',
-    department: isAdmin ? '校团委失物招领中心' : '计算机科学与技术学院',
-    className: isAdmin ? '行政楼105室服务台' : '计科2301班',
+    department: isAdmin ? '校团委失物招领中心' : '智能科学与技术学院',
+    className: isAdmin ? '行政楼105室服务台' : '24智能1班',
     avatarUrl: fbUser.photoURL || undefined,
     isDemoRole: false,
     createdAt: new Date().toISOString(),

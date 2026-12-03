@@ -40,9 +40,11 @@ def main():
     )
     print(
         f"   MacBook -> raw={rec1['rawModelClass']}, cat={rec1['mappedCampusCategory']}, "
-        f"conf={rec1['confidence']}, bbox={rec1['bbox']}, color={rec1['color']}, {rec1['latencyMs']}ms"
+        f"conf={rec1['confidence']}, bbox={rec1['bbox']}, boxes={len(rec1.get('detectedObjects') or [])}, "
+        f"color={rec1['color']}, desc='{rec1.get('visualDescription')}', {rec1['latencyMs']}ms"
     )
     assert rec1["mappedCampusCategory"] == "数码电子"
+    assert len(rec1.get("detectedObjects") or []) >= 1
 
     rec2 = ai_engine.recognize_image(
         image_url="/images/item_blue_campus_card_1794213313422.jpg",
@@ -51,9 +53,14 @@ def main():
     )
     print(
         f"   Campus Card -> raw={rec2['rawModelClass']}, cat={rec2['mappedCampusCategory']}, "
-        f"conf={rec2['confidence']}, color={rec2['color']}, {rec2['latencyMs']}ms"
+        f"conf={rec2['confidence']}, boxes={len(rec2.get('detectedObjects') or [])}, "
+        f"color={rec2['color']}, {rec2['latencyMs']}ms"
     )
     assert rec2["mappedCampusCategory"] == "证件卡类"
+
+    rec_txt = ai_engine.recognize_image(title="黑色保温杯", description="体育馆看台")
+    assert rec_txt["mappedCampusCategory"] == "水杯雨伞"
+    print(f"   Text-only recognize -> cat={rec_txt['mappedCampusCategory']}, color={rec_txt['color']}")
 
     print("3. Testing offline 3-strategy evaluation benchmark...")
     for key in ("dataset", "dataset_control", "dataset_blind"):
@@ -76,12 +83,18 @@ def main():
     assert r_bundle.status_code == 200
     b = r_bundle.json()
     print(f"   /api/bundle -> users={len(b['users'])}, items={len(b['items'])}, embs={len(b['embeddings'])}, matches={len(b['matches'])}")
+    assert len(b["users"]) == 4
     assert len(b["items"]) == 16
     assert len(b["matches"]) == 6
 
-    r_login = client.post("/api/auth/password-login", json={"account": "2023010982", "password": "cqca123456"})
+    r_login = client.post("/api/auth/password-login", json={"account": "2024900330", "password": "123456"})
     assert r_login.status_code == 200 and r_login.json()["ok"] is True
+    assert r_login.json()["user"]["displayName"] == "何光远"
     print(f"   /api/auth/password-login -> OK ({r_login.json()['user']['displayName']})")
+
+    r_sms_status = client.get("/api/auth/sms-status")
+    assert r_sms_status.status_code == 200 and r_sms_status.json()["ok"] is True
+    print(f"   /api/auth/sms-status -> configured={r_sms_status.json()['configured']}")
 
     r_ana = client.get("/api/analytics/overview")
     assert r_ana.status_code == 200
@@ -95,7 +108,7 @@ def main():
         "/api/agent/chat",
         json={
             "messages": [{"role": "user", "content": "我的校园一卡通在食堂丢了怎么挂失补办？"}],
-            "currentUser": {"uid": "demo_student_li", "displayName": "李明轩", "role": "student"},
+            "currentUser": {"uid": "student_he", "displayName": "何光远", "role": "student"},
         },
     )
     assert r_agent.status_code == 200
