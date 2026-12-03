@@ -323,14 +323,36 @@ def _tool_get_user_status(
         if uid in (c["claimantUid"], roles["loserUid"], roles["finderUid"]) or user_dict.get("role") == "admin":
             # Respect voucher isolation: only show handoverCode to loserUid
             can_see_code = c["status"] == "approved_handover" and uid == roles["loserUid"]
+            handover_mode = c.get("handoverMode") or (
+                "service_center" if roles["finderUid"] == "admin_shx614519" else "self_handover"
+            )
+            guidance = None
+            if c["status"] == "approved_handover":
+                if can_see_code:
+                    guidance = (
+                        "您是失主，请前往行政楼 105 室失物招领服务中心，出示 6 位交接码找苏老师核销领取"
+                        if handover_mode == "service_center"
+                        else "您是失主，请与对方同学约定校内当面交付，查验无误后出示 6 位交接码给拾主核销"
+                    )
+                else:
+                    guidance = (
+                        "双方已选择服务中心代管领取，放至行政楼 105 室后由苏老师或拾主输入失主 6 位交接码核销"
+                        if handover_mode == "service_center"
+                        else "对方已确认交接，请与失主私信约定当面交付，核对并输入失主出示的 6 位交接码完成归还"
+                    )
+            elif c["status"] == "pending_review":
+                guidance = "可先私信联系对方同学核对特征并商量自行当面交接，或选择寄存服务中心领取（无需等待管理员审核）"
             my_claims.append(
                 {
                     "claimId": c["id"],
                     "itemTitle": c.get("itemTitle") or c["itemId"],
                     "status": c["status"],
                     "claimType": roles["claimType"],
+                    "handoverMode": handover_mode,
+                    "meetingNote": c.get("meetingNote"),
                     "reviewNote": c.get("reviewNote"),
                     "handoverCodeVisibleToYou": c["handoverCode"] if can_see_code else None,
+                    "handoverGuidance": guidance,
                 }
             )
 
