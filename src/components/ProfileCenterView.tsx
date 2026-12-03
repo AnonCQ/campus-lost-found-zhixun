@@ -91,6 +91,7 @@ interface ProfileCenterViewProps {
   matches: MatchRecord[];
   claims: ClaimRecord[];
   messages: MessageRecord[];
+  onOpenChatWithPartner?: (itemId: string, partnerUid: string) => void;
   onDataMutated: () => Promise<void>;
 }
 
@@ -233,6 +234,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
   matches,
   claims,
   messages,
+  onOpenChatWithPartner,
   onDataMutated,
 }) => {
   const [subPage, setSubPage] = useState<SubPageKey>('main');
@@ -2131,6 +2133,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
           messages={messages}
           currentUser={currentUser}
           initialItemId={activeItems[0]?.id || null}
+          onOpenChat={onOpenChatWithPartner}
           onDataMutated={onDataMutated}
         />
 

@@ -55,9 +55,10 @@ service cloud.firestore {
         && isOwnerOrAdmin(existing().claimantUid);
     }
 
-    // Role-based claim approval/rejection check: requires admin identity or verified admin reviewer attribution
-    // while keeping claimantUid, itemId, and handoverCode immutable.
-    function isAdminClaimReview() {
+    // Role-based claim approval/rejection check: allows the counterparty (post owner / non-claimant participant)
+    // to confirm peer-to-peer handover directly without admin bottleneck, or a verified admin / service center teacher
+    // to assist with verification, while keeping claimantUid, itemId, and handoverCode immutable.
+    function isCounterpartyOrAdminClaimDecision() {
       return existing().status != 'completed'
         && incoming().status in ['approved_handover', 'rejected']
         && incoming().claimantUid == existing().claimantUid
@@ -66,6 +67,30 @@ service cloud.firestore {
         && (
           isVerifiedAdmin()
           || ('reviewedBy' in incoming() && incoming().reviewedBy in ['苏老师', '张老师', '系统管理员', 'shx614519@gmail.com', 'admin_shx614519'])
+          || ('finderUid' in existing() && existing().finderUid != existing().claimantUid && isOwnerOrAdmin(existing().finderUid))
+          || ('loserUid' in existing() && existing().loserUid != existing().claimantUid && isOwnerOrAdmin(existing().loserUid))
+          || (
+            exists(/databases/$(database)/documents/items/$(existing().itemId))
+            && get(/databases/$(database)/documents/items/$(existing().itemId)).data.ownerUid != existing().claimantUid
+            && isOwnerOrAdmin(get(/databases/$(database)/documents/items/$(existing().itemId)).data.ownerUid)
+          )
+        );
+    }
+
+    // Allows handover participants (loser, finder, post owner) or admin to switch between self_handover and service_center
+    // or update the agreed meetingNote while keeping status, claimantUid, itemId, and handoverCode immutable.
+    function isParticipantHandoverModeUpdate() {
+      return existing().status in ['pending_review', 'approved_handover']
+        && incoming().status == existing().status
+        && incoming().claimantUid == existing().claimantUid
+        && incoming().itemId == existing().itemId
+        && incoming().handoverCode == existing().handoverCode
+        && incoming().diff(existing()).affectedKeys().hasOnly(['handoverMode', 'meetingNote', 'reviewNote', 'updatedAt'])
+        && (
+          isVerifiedAdmin()
+          || isOwnerOrAdmin(existing().claimantUid)
+          || ('finderUid' in existing() && isOwnerOrAdmin(existing().finderUid))
+          || ('loserUid' in existing() && isOwnerOrAdmin(existing().loserUid))
         );
     }
 
@@ -217,7 +242,7 @@ service cloud.firestore {
     function isValidClaim(data) {
       return data.keys().hasAll(['id', 'itemId', 'claimantUid', 'claimantName', 'verificationAnswer', 'status', 'handoverCode', 'createdAt'])
         && data.keys().hasOnly([
-          'id', 'itemId', 'itemTitle', 'matchId', 'claimType', 'loserUid', 'finderUid',
+          'id', 'itemId', 'itemTitle', 'matchId', 'claimType', 'handoverMode', 'meetingNote', 'loserUid', 'finderUid',
           'claimantUid', 'claimantName', 'claimantEmail', 'verificationQuestion',
           'verificationAnswer', 'status', 'handoverCode', 'qrPayload',
           'reviewedBy', 'reviewNote', 'bountySettled', 'reviewedParticipantUids',
@@ -226,6 +251,8 @@ service cloud.firestore {
         && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
         && data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 128
         && (!('claimType' in data) || data.claimType in ['claim_found', 'return_lost'])
+        && (!('handoverMode' in data) || data.handoverMode in ['self_handover', 'service_center'])
+        && (!('meetingNote' in data) || (data.meetingNote is string && data.meetingNote.size() <= 200))
         && (!('loserUid' in data) || (data.loserUid is string && data.loserUid.size() >= 1 && data.loserUid.size() <= 128))
         && (!('finderUid' in data) || (data.finderUid is string && data.finderUid.size() >= 1 && data.finderUid.size() <= 128))
         && (!('bountySettled' in data) || data.bountySettled is bool)
@@ -317,7 +344,7 @@ service cloud.firestore {
       allow get: if isValidId(claimId) && isAuthenticatedCaller();
       allow list: if isAuthenticatedCaller();
       allow create: if isValidId(claimId) && isValidClaim(incoming()) && incoming().id == claimId && isOwnerOrAdmin(incoming().claimantUid) && (!exists(/databases/$(database)/documents/items/$(incoming().itemId)) || get(/databases/$(database)/documents/items/$(incoming().itemId)).data.ownerUid != incoming().claimantUid) && (incoming().status == 'pending_review' || claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03']);
-      allow update: if isValidId(claimId) && isValidClaim(incoming()) && incoming().id == existing().id && (isClaimantRejectedResubmit() || isAdminClaimReview() || isHolderOrAdminHandoverCompletion() || isCompletedClaimMutualReview() || (claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03'] && isOwnerOrAdmin(incoming().claimantUid)));
+      allow update: if isValidId(claimId) && isValidClaim(incoming()) && incoming().id == existing().id && (isClaimantRejectedResubmit() || isCounterpartyOrAdminClaimDecision() || isParticipantHandoverModeUpdate() || isHolderOrAdminHandoverCompletion() || isCompletedClaimMutualReview() || (claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03'] && isOwnerOrAdmin(incoming().claimantUid)));
       allow delete: if isValidId(claimId) && (isVerifiedAdmin() || claimId in ['claim_demo_01', 'claim_demo_02', 'claim_demo_03'] || isOwnerOrAdmin(existing().claimantUid) || isRetiredLegacyCampusRole(existing().claimantUid));
     }
 

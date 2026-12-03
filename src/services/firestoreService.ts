@@ -32,6 +32,7 @@ import {
   EMBEDDING_MODEL_VERSION,
   GEMINI_MODEL,
   getDeterministicEmbeddingId,
+  HandoverMode,
   ImageEmbedding,
   LostFoundItem,
   MatchingWeightsConfig,
@@ -1487,6 +1488,8 @@ export async function createClaimRequest(params: {
   item: LostFoundItem;
   matchId?: string;
   verificationAnswer: string;
+  handoverMode?: HandoverMode;
+  meetingNote?: string;
   actor: UserProfile;
 }): Promise<ClaimRecord> {
   await ensureAnonymousOrActiveSession();
@@ -1517,7 +1520,7 @@ export async function createClaimRequest(params: {
     if (existingSnap.exists()) {
       existingClaim = existingSnap.data() as ClaimRecord;
       if (existingClaim.status === 'pending_review' || existingClaim.status === 'approved_handover') {
-        throw new Error('您已提交过该物品的核验申请，请在「我的 → 认领进度与交接码」查看审核与交接进度');
+        throw new Error('您已提交过该物品的认领或归还记录，请在「我的 → 认领进度与交接码」查看进展');
       }
       if (existingClaim.status === 'completed') {
         throw new Error('该物品已完成当面交接归还，无需重复提交');
@@ -1533,6 +1536,10 @@ export async function createClaimRequest(params: {
   const claimType = params.item.type === 'lost' ? 'return_lost' : 'claim_found';
   const loserUid = claimType === 'return_lost' ? params.item.ownerUid : params.actor.uid;
   const finderUid = claimType === 'claim_found' ? params.item.ownerUid : params.actor.uid;
+  const defaultHandoverMode: HandoverMode =
+    params.item.ownerUid === 'admin_shx614519' ? 'service_center' : 'self_handover';
+  const handoverMode: HandoverMode = params.handoverMode || defaultHandoverMode;
+  const cleanMeetingNote = (params.meetingNote || '').trim().slice(0, 200) || undefined;
 
   const codeNum = Math.floor(100000 + Math.random() * 900000);
   const handoverCode = String(codeNum);
@@ -1544,6 +1551,8 @@ export async function createClaimRequest(params: {
     itemTitle: params.item.title,
     matchId: params.matchId || existingClaim?.matchId,
     claimType,
+    handoverMode,
+    meetingNote: cleanMeetingNote,
     loserUid,
     finderUid,
     claimantUid: params.actor.uid,
@@ -1565,11 +1574,15 @@ export async function createClaimRequest(params: {
       status: 'claiming',
       updatedAt: now,
     });
+    const modeDesc =
+      handoverMode === 'service_center'
+        ? '寄存服务中心（行政楼 105 室）找老师领取'
+        : '双方自行约定当面交接';
     await recordAuditLog(
       params.actor,
       existingClaim ? 'CLAIM_RESUBMIT' : 'CLAIM_SUBMIT',
       claimId,
-      `${existingClaim ? '补充特征重新提交' : '提交'}${claimType === 'return_lost' ? '失物归还线索' : '拾物认领申请'} [${params.item.title}]，等待管理员初审。`
+      `${existingClaim ? '补充特征重新提交' : '提交'}${claimType === 'return_lost' ? '失物归还线索' : '拾物认领申请'} [${params.item.title}]，交付方式：${modeDesc}，等待对方确认。`
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `claims/${claimId}`);
@@ -1577,24 +1590,42 @@ export async function createClaimRequest(params: {
   return claim;
 }
 
-export async function reviewClaimByAdmin(
+export async function confirmOrRejectClaim(
   claim: ClaimRecord,
   item: LostFoundItem | undefined,
   decision: 'approved_handover' | 'rejected',
   reviewNote: string,
-  adminActor: UserProfile
+  actor: UserProfile,
+  options?: { handoverMode?: HandoverMode; meetingNote?: string }
 ): Promise<void> {
   await ensureAnonymousOrActiveSession();
-  if (adminActor.role !== 'admin') {
-    throw new Error('权限不足：仅失物招领中心管理员可执行认领审核操作');
-  }
-  const now = new Date().toISOString();
-  const cleanReviewer = adminActor.displayName.replace(/\s*\(.*?\)/g, '');
   const { claimType, loserUid, finderUid } = resolveClaimRoleActors(claim, item);
+  const isAdmin = actor.role === 'admin';
+  const isCounterparty =
+    actor.uid !== claim.claimantUid &&
+    (item?.ownerUid === actor.uid ||
+      (claimType === 'return_lost' ? actor.uid === loserUid : actor.uid === finderUid));
+
+  if (!isAdmin && !isCounterparty) {
+    throw new Error('权限不足：仅对方同学（帖子发布人）或服务中心老师可确认核验申请');
+  }
+
+  const now = new Date().toISOString();
+  const cleanReviewer = actor.displayName.replace(/\s*\(.*?\)/g, '');
+  const nextHandoverMode: HandoverMode =
+    options?.handoverMode ||
+    claim.handoverMode ||
+    (finderUid === 'admin_shx614519' ? 'service_center' : 'self_handover');
+  const nextMeetingNote =
+    options?.meetingNote !== undefined
+      ? options.meetingNote.trim().slice(0, 200) || undefined
+      : claim.meetingNote;
 
   const updatedClaim: ClaimRecord = {
     ...claim,
     claimType,
+    handoverMode: nextHandoverMode,
+    meetingNote: nextMeetingNote,
     loserUid,
     finderUid,
     status: decision,
@@ -1616,7 +1647,7 @@ export async function reviewClaimByAdmin(
     batch.set(doc(db, 'claims', claim.id), stripUndefined(updatedClaim));
 
     if (decision === 'approved_handover') {
-      // Auto-reject any competing pending_review applications once a candidate enters face-to-face handover
+      // Auto-reject any competing pending_review applications once a candidate enters handover
       for (const oc of otherClaims) {
         if (oc.status === 'pending_review') {
           batch.set(
@@ -1625,7 +1656,7 @@ export async function reviewClaimByAdmin(
               ...oc,
               status: 'rejected',
               reviewedBy: cleanReviewer,
-              reviewNote: '该物品已有其他申请人通过特征初审进入当面交接环节。',
+              reviewNote: '该物品已与其他同学确认特征并进入交接环节。',
               updatedAt: now,
             })
           );
@@ -1652,11 +1683,66 @@ export async function reviewClaimByAdmin(
     }
 
     await batch.commit();
+    const rolePrefix = isCounterparty && !isAdmin ? `对方同学 ${cleanReviewer}` : `服务中心 ${cleanReviewer}`;
+    const modeLabel =
+      nextHandoverMode === 'service_center' ? '服务中心代管领取' : '双方自行当面交接';
     await recordAuditLog(
-      adminActor,
+      actor,
       decision === 'approved_handover' ? 'CLAIM_APPROVE' : 'CLAIM_REJECT',
       claim.id,
-      `管理员审核${claimType === 'return_lost' ? '归还线索单' : '认领单'} [${claim.id}] 结果：${decision === 'approved_handover' ? '审核通过进入当面交接' : '驳回'}。备注：${reviewNote}`
+      `${rolePrefix}处理${claimType === 'return_lost' ? '归还线索单' : '认领单'} [${claim.id}]：${
+        decision === 'approved_handover' ? `确认通过（${modeLabel}）` : '退回补充特征'
+      }。备注：${reviewNote}`
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `claims/${claim.id}`);
+  }
+}
+
+export const reviewClaimByAdmin = confirmOrRejectClaim;
+
+export async function updateClaimHandoverMode(
+  claim: ClaimRecord,
+  item: LostFoundItem | undefined,
+  nextMode: HandoverMode,
+  meetingNote: string | undefined,
+  actor: UserProfile
+): Promise<void> {
+  await ensureAnonymousOrActiveSession();
+  if (claim.status === 'completed' || claim.status === 'rejected') {
+    throw new Error('当前状态不支持更改交接方式');
+  }
+  const { loserUid, finderUid } = resolveClaimRoleActors(claim, item);
+  const isParticipant =
+    actor.role === 'admin' ||
+    actor.uid === claim.claimantUid ||
+    actor.uid === loserUid ||
+    actor.uid === finderUid ||
+    actor.uid === item?.ownerUid;
+  if (!isParticipant) {
+    throw new Error('仅本次认领双方同学或服务中心老师可调整交接方式');
+  }
+
+  const now = new Date().toISOString();
+  const cleanNote = (meetingNote || '').trim().slice(0, 200);
+  const cleanActor = actor.displayName.replace(/\s*\(.*?\)/g, '');
+  const autoNote =
+    nextMode === 'service_center'
+      ? `${cleanActor}已切换为「服务中心代管领取」，拾主放置到行政楼 105 室后，失主凭 6 位交接码找苏老师领取。`
+      : `${cleanActor}已切换为「双方自行当面交接」，请私信约定校内碰面时间地点并凭 6 位交接码核销。`;
+
+  try {
+    await updateDoc(doc(db, 'claims', claim.id), {
+      handoverMode: nextMode,
+      meetingNote: cleanNote || (nextMode === 'service_center' ? '行政楼 105 室失物招领服务中心（找苏老师领取）' : '双方私信约定校内地点当面交付'),
+      reviewNote: autoNote,
+      updatedAt: now,
+    });
+    await recordAuditLog(
+      actor,
+      'CLAIM_HANDOVER_MODE_CHANGE',
+      claim.id,
+      `调整交接方式为：${nextMode === 'service_center' ? '寄存服务中心领取' : '双方自行当面交接'}`
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `claims/${claim.id}`);

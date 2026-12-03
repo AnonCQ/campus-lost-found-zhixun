@@ -161,6 +161,8 @@
         "itemId": { "type": "string", "maxLength": 128 },
         "matchId": { "type": "string", "maxLength": 256 },
         "claimType": { "type": "string", "enum": ["claim_found", "return_lost"], "maxLength": 32 },
+        "handoverMode": { "type": "string", "enum": ["self_handover", "service_center"], "maxLength": 32 },
+        "meetingNote": { "type": "string", "maxLength": 200 },
         "loserUid": { "type": "string", "maxLength": 128 },
         "finderUid": { "type": "string", "maxLength": 128 },
         "claimantUid": { "type": "string", "maxLength": 128 },

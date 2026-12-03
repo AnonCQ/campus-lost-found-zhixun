@@ -588,18 +588,27 @@ function toolGetUserStatus(
 
     // P0-2 Strict Voucher Isolation: handoverCode is ONLY visible to loserUid when approved_handover
     const canSeeCode = c.status === 'approved_handover' && uid === roles.loserUid;
+    const handoverMode = c.handoverMode || (roles.finderUid === 'admin_shx614519' ? 'service_center' : 'self_handover');
     myClaims.push({
       claimId: c.id,
       itemTitle: c.itemTitle || it?.title || c.itemId,
       status: c.status,
       claimType: roles.claimType,
+      handoverMode,
+      meetingNote: c.meetingNote || null,
       reviewNote: c.reviewNote || null,
       handoverCodeVisibleToYou: canSeeCode ? c.handoverCode : null,
       handoverGuidance:
         c.status === 'approved_handover'
           ? canSeeCode
-            ? '您是失主，请当面出示 6 位交接码供拾主或老师核销'
-            : '审核已通过，请当面核验物品并输入失主出示的 6 位交接码完成核销'
+            ? handoverMode === 'service_center'
+              ? '您是失主，请前往行政楼 105 室失物招领服务中心，出示 6 位交接码找苏老师核销领取'
+              : '您是失主，请与对方同学约定校内当面交付，查验无误后出示 6 位交接码给拾主核销'
+            : handoverMode === 'service_center'
+            ? '双方已选择服务中心代管领取，放至行政楼 105 室后由苏老师或拾主输入失主 6 位交接码核销'
+            : '对方已确认交接，请与失主私信约定当面交付，核对并输入失主出示的 6 位交接码完成归还'
+          : c.status === 'pending_review'
+          ? '可先私信联系对方同学核对特征并商量自行当面交接，或选择寄存服务中心领取（无需等待管理员审核）'
           : null,
     });
   }
