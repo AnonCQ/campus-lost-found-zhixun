@@ -21,6 +21,11 @@ backend/models/*.pt
 *.pt
 *.pth
 
+# Local Course Design Specifications (keep locally, do not upload to GitHub)
+docs/*.docx
+docs/*.pdf
+~$*.docx
+
 # IDE / OS
 .DS_Store
 Thumbs.db
