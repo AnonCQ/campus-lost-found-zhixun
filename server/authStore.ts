@@ -13,6 +13,8 @@
  *    - Honest unconfigured status when SMTP secrets are absent (no fake send, no bypass)
  */
 
+import fs from 'fs';
+import path from 'path';
 import nodeCrypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { SEED_USERS } from '../src/data/seedData.ts';
@@ -80,6 +82,88 @@ export interface EmailVerificationCodeRecord {
 const passwordLockoutByKey = new Map<string, PasswordLockoutState>();
 const activeEmailCodesByEmail = new Map<string, EmailVerificationCodeRecord>();
 
+export interface RegisteredAccountRecord {
+  uid: string;
+  saltHex: string;
+  hashHex: string;
+  user: UserProfile;
+  createdAt: string;
+}
+
+const REGISTERED_HASH_STORE_PATH = path.resolve(process.cwd(), '.zhixun_auth_hashes.json');
+const registeredAccountsByUid = new Map<string, RegisteredAccountRecord>();
+
+function loadRegisteredAccountsFromDisk(): void {
+  try {
+    if (!fs.existsSync(REGISTERED_HASH_STORE_PATH)) return;
+    const raw = fs.readFileSync(REGISTERED_HASH_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry.uid === 'string' &&
+        /^student_reg_[a-zA-Z0-9]+$/.test(entry.uid) &&
+        typeof entry.saltHex === 'string' &&
+        typeof entry.hashHex === 'string' &&
+        entry.user &&
+        typeof entry.user.email === 'string'
+      ) {
+        registeredAccountsByUid.set(entry.uid, {
+          uid: entry.uid,
+          saltHex: entry.saltHex,
+          hashHex: entry.hashHex,
+          user: {
+            ...entry.user,
+            uid: entry.uid,
+            role: 'student',
+            isDemoRole: false,
+          },
+          createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[AuthStore] Failed to load registered hash store:', err);
+  }
+}
+
+function persistRegisteredAccountsToDisk(): void {
+  try {
+    const records = Array.from(registeredAccountsByUid.values());
+    fs.writeFileSync(REGISTERED_HASH_STORE_PATH, JSON.stringify(records, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  } catch (err) {
+    console.warn('[AuthStore] Failed to persist registered hash store:', err);
+  }
+}
+
+loadRegisteredAccountsFromDisk();
+
+export function hydrateRegisteredAccount(record: RegisteredAccountRecord): void {
+  if (!record?.uid || !record.saltHex || !record.hashHex || !record.user) return;
+  registeredAccountsByUid.set(record.uid, {
+    ...record,
+    user: {
+      ...record.user,
+      uid: record.uid,
+      role: 'student',
+      isDemoRole: false,
+    },
+  });
+}
+
+export function getRegisteredAccountRecord(uid: string): RegisteredAccountRecord | undefined {
+  return registeredAccountsByUid.get(uid);
+}
+
+export function getAllCampusUsers(): UserProfile[] {
+  const registeredUsers = Array.from(registeredAccountsByUid.values()).map((r) => r.user);
+  return [...SEED_USERS, ...registeredUsers];
+}
+
 export function normalizeIdentifier(raw: string): string {
   return String(raw || '').trim().toLowerCase();
 }
@@ -89,7 +173,7 @@ export function findPresetUserByAccountIdentifier(accountInput: string): UserPro
   if (!normalized) return undefined;
   const normalizedDigits = normalized.replace(/[\s\-()]/g, '').replace(/^\+?86/, '');
 
-  return SEED_USERS.find((u) => {
+  return getAllCampusUsers().find((u) => {
     const candidates = [u.studentId, u.displayName, u.email, u.phone, u.uid]
       .filter((v): v is string => Boolean(v))
       .map((v) => v.trim().toLowerCase());
@@ -105,7 +189,7 @@ export function findPresetUserByAccountIdentifier(accountInput: string): UserPro
 export function findPresetUserByEmail(emailInput: string): UserProfile | undefined {
   const normalized = normalizeIdentifier(emailInput);
   if (!normalized) return undefined;
-  return SEED_USERS.find((u) => u.email.trim().toLowerCase() === normalized);
+  return getAllCampusUsers().find((u) => u.email.trim().toLowerCase() === normalized);
 }
 
 function timingSafeHexEqual(hexA: string, hexB: string): boolean {
@@ -183,7 +267,9 @@ export function verifyPasswordLogin(
     passwordLockoutByKey.delete(lockoutKey);
   }
 
-  const cred = matchedUser ? PRESET_PASSWORD_CREDENTIALS[matchedUser.uid] : undefined;
+  const cred: SaltedPasswordCredential | undefined = matchedUser
+    ? PRESET_PASSWORD_CREDENTIALS[matchedUser.uid] || registeredAccountsByUid.get(matchedUser.uid)
+    : undefined;
   let passwordMatched = false;
 
   if (cred) {
@@ -575,7 +661,181 @@ export function normalizePhone(raw: string): string {
 export function findPresetUserByPhone(phoneInput: string): UserProfile | undefined {
   const normalized = normalizePhone(phoneInput);
   if (!normalized) return undefined;
-  return SEED_USERS.find((u) => normalizePhone(u.phone || '') === normalized);
+  return getAllCampusUsers().find((u) => normalizePhone(u.phone || '') === normalized);
+}
+
+export interface RegisterCampusAccountInput {
+  displayName?: unknown;
+  studentId?: unknown;
+  email?: unknown;
+  phone?: unknown;
+  department?: unknown;
+  className?: unknown;
+  password?: unknown;
+}
+
+export type RegisterCampusAccountResult =
+  | {
+      ok: true;
+      status: 201;
+      user: UserProfile;
+      credentialRecord: RegisteredAccountRecord;
+    }
+  | {
+      ok: false;
+      status: 400 | 409;
+      code:
+        | 'INVALID_NAME'
+        | 'INVALID_STUDENT_ID'
+        | 'INVALID_EMAIL'
+        | 'INVALID_PHONE'
+        | 'INVALID_PASSWORD'
+        | 'EMAIL_EXISTS'
+        | 'STUDENT_ID_EXISTS'
+        | 'PHONE_EXISTS';
+      error: string;
+    };
+
+/**
+ * Registers a new campus student account with strict server-side input validation,
+ * uniqueness checks (against preset, registered, and live Firestore users),
+ * and salted scrypt password hashing (never storing plaintext passwords).
+ */
+export function registerCampusAccount(
+  input: RegisterCampusAccountInput,
+  liveFirestoreUsers: UserProfile[] = []
+): RegisterCampusAccountResult {
+  const displayName = String(input.displayName ?? '').trim();
+  const studentId = String(input.studentId ?? '').trim();
+  const email = normalizeIdentifier(String(input.email ?? ''));
+  const phoneRaw = String(input.phone ?? '').trim();
+  const phone = phoneRaw ? normalizePhone(phoneRaw) : '';
+  const department = String(input.department ?? '').trim().slice(0, 60) || '计算机科学与技术学院';
+  const className = String(input.className ?? '').trim().slice(0, 60) || '校园同学';
+  const password = typeof input.password === 'string' ? input.password : '';
+
+  if (!displayName || displayName.length < 1 || displayName.length > 30) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_NAME',
+      error: '请输入 1～30 个字的姓名或昵称',
+    };
+  }
+
+  if (!/^[a-zA-Z0-9_-]{4,24}$/.test(studentId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_STUDENT_ID',
+      error: '学号需为 4～24 位字母、数字、下划线或连字符',
+    };
+  }
+
+  if (!email || email.length > 128 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_EMAIL',
+      error: '请输入有效的邮箱地址',
+    };
+  }
+
+  if (phone && !/^1[3-9]\d{9}$/.test(phone)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PHONE',
+      error: '请输入有效的 11 位手机号（或留空选填）',
+    };
+  }
+
+  if (password.length < 6 || password.length > 64) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_PASSWORD',
+      error: '登录密码长度需为 6～64 位',
+    };
+  }
+
+  const allKnownUsers = [...getAllCampusUsers(), ...liveFirestoreUsers];
+
+  if (allKnownUsers.some((u) => normalizeIdentifier(u.email) === email)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'EMAIL_EXISTS',
+      error: '该邮箱已被注册，请直接登录或更换邮箱',
+    };
+  }
+
+  if (
+    allKnownUsers.some(
+      (u) => u.studentId && normalizeIdentifier(u.studentId) === normalizeIdentifier(studentId)
+    )
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'STUDENT_ID_EXISTS',
+      error: '该学号已被注册，请直接登录或核对学号',
+    };
+  }
+
+  if (phone && allKnownUsers.some((u) => u.phone && normalizePhone(u.phone) === phone)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'PHONE_EXISTS',
+      error: '该手机号已被注册，请直接登录或更换手机号',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const uid = `student_reg_${nodeCrypto.randomBytes(6).toString('hex')}`;
+  const saltHex = nodeCrypto.randomBytes(16).toString('hex');
+  const hashHex = deriveScryptHex(password, saltHex, PASSWORD_KEY_LEN);
+
+  const newUser: UserProfile = {
+    uid,
+    email,
+    displayName,
+    role: 'student',
+    ...(phone ? { phone } : {}),
+    studentId,
+    department,
+    className,
+    bio: '新加入智寻校园的同学，一起让寻物更安心。',
+    walletBalance: 100,
+    walletTransactions: [],
+    reviews: [],
+    browsedItemIds: [],
+    readNotificationIds: [],
+    darkMode: false,
+    pushNotifyEnabled: true,
+    isDemoRole: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const credentialRecord: RegisteredAccountRecord = {
+    uid,
+    saltHex,
+    hashHex,
+    user: newUser,
+    createdAt: nowIso,
+  };
+
+  registeredAccountsByUid.set(uid, credentialRecord);
+  persistRegisteredAccountsToDisk();
+
+  return {
+    ok: true,
+    status: 201,
+    user: newUser,
+    credentialRecord,
+  };
 }
 
 function isSafeExternalHttpsUrl(rawUrl: string): boolean {
@@ -831,4 +1091,126 @@ export function verifySmsCodeLogin(
     user: matchedUser,
   };
 }
+
+// ============================================================================
+// Server-Side Signed Session Token (HMAC-SHA256) & Constant-Time Helpers
+// ============================================================================
+
+export interface CampusSessionPayload {
+  uid: string;
+  email: string;
+  role: 'admin' | 'student';
+  displayName: string;
+  iat: number;
+  exp: number;
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_HMAC_SECRET =
+  (process.env.SESSION_SECRET || '').trim() ||
+  nodeCrypto
+    .createHash('sha256')
+    .update('zhixun_campus_hmac_v1_gen-lang-client-0274035340_1:891227731546:web:cc48f1f56c54251ca511fd')
+    .digest('hex');
+
+export function issueCampusSessionToken(
+  user: Pick<UserProfile, 'uid' | 'email' | 'role' | 'displayName'>,
+  nowMs: number = Date.now()
+): string {
+  const payload: CampusSessionPayload = {
+    uid: String(user.uid || '').trim(),
+    email: String(user.email || '').trim(),
+    role: user.role === 'admin' ? 'admin' : 'student',
+    displayName: String(user.displayName || '').trim(),
+    iat: nowMs,
+    exp: nowMs + SESSION_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigHex = nodeCrypto
+    .createHmac('sha256', SESSION_HMAC_SECRET)
+    .update(payloadB64)
+    .digest('hex');
+  return `zxs1.${payloadB64}.${sigHex}`;
+}
+
+export function verifyCampusSessionToken(
+  rawToken: string | undefined | null,
+  nowMs: number = Date.now()
+): CampusSessionPayload | null {
+  if (!rawToken || typeof rawToken !== 'string') return null;
+  const trimmed = rawToken.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== 'zxs1') return null;
+  const [, payloadB64, sigHex] = parts;
+  if (!payloadB64 || !sigHex || !/^[0-9a-f]{64}$/i.test(sigHex)) return null;
+
+  const expectedSigHex = nodeCrypto
+    .createHmac('sha256', SESSION_HMAC_SECRET)
+    .update(payloadB64)
+    .digest('hex');
+  if (!timingSafeHexEqual(sigHex.toLowerCase(), expectedSigHex.toLowerCase())) {
+    return null;
+  }
+
+  try {
+    const jsonStr = Buffer.from(payloadB64, 'base64url').toString('utf8');
+    const parsed = JSON.parse(jsonStr) as CampusSessionPayload;
+    if (
+      !parsed ||
+      typeof parsed.uid !== 'string' ||
+      !parsed.uid ||
+      (parsed.role !== 'admin' && parsed.role !== 'student') ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= nowMs
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function extractVerifiedSessionFromHeaders(headers: {
+  authorization?: string;
+  cookie?: string;
+  'x-campus-session'?: string | string[];
+}): CampusSessionPayload | null {
+  const customHeader = headers['x-campus-session'];
+  const headerToken = Array.isArray(customHeader) ? customHeader[0] : customHeader;
+  if (headerToken) {
+    const verified = verifyCampusSessionToken(headerToken);
+    if (verified) return verified;
+  }
+
+  const authHeader = headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearerToken = authHeader.slice(7).trim();
+    const verified = verifyCampusSessionToken(bearerToken);
+    if (verified) return verified;
+  }
+
+  const rawCookie = headers.cookie || '';
+  if (rawCookie) {
+    const match = rawCookie.match(/(?:^|;\s*)campus_session=([^;]+)/);
+    if (match?.[1]) {
+      try {
+        const decoded = decodeURIComponent(match[1].trim());
+        const verified = verifyCampusSessionToken(decoded);
+        if (verified) return verified;
+      } catch {
+        // Ignore malformed cookie
+      }
+    }
+  }
+
+  return null;
+}
+
+export function timingSafeStringEqual(strA: string, strB: string): boolean {
+  const hashA = nodeCrypto.createHash('sha256').update(String(strA)).digest();
+  const hashB = nodeCrypto.createHash('sha256').update(String(strB)).digest();
+  return nodeCrypto.timingSafeEqual(hashA, hashB) && String(strA).length === String(strB).length;
+}
+
 

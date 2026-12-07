@@ -11,12 +11,37 @@ import {
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  type Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
 import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createOptimizedFirestore(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createOptimizedFirestore();
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 storage.maxUploadRetryTime = 3500;
@@ -136,13 +161,53 @@ async function testConnection() {
     }
   }
 }
-testConnection();
+
+if (typeof window !== 'undefined') {
+  const scheduleIdle =
+    (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void })
+      .requestIdleCallback || ((cb: () => void) => window.setTimeout(cb, 1200));
+  scheduleIdle(() => {
+    void testConnection();
+  }, { timeout: 2500 });
+}
 
 export async function signInWithGooglePopup() {
   return signInWithPopup(auth, googleProvider);
 }
 
+let activeCampusSessionToken: string | null = null;
+
+export function setCampusSessionToken(token: string | null): void {
+  activeCampusSessionToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getCampusSessionToken(): string | null {
+  return activeCampusSessionToken;
+}
+
+export async function getCampusAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (activeCampusSessionToken) {
+    headers['X-Campus-Session'] = activeCampusSessionToken;
+    headers['Authorization'] = `Bearer ${activeCampusSessionToken}`;
+    return headers;
+  }
+  if (auth.currentUser && !auth.currentUser.isAnonymous) {
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    } catch {
+      // Ignore if token refresh fails
+    }
+  }
+  return headers;
+}
+
 export async function signOutFirebase() {
+  activeCampusSessionToken = null;
+  fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
   await signOut(auth);
   sessionBootstrapPromise = null;
   await ensureAnonymousOrActiveSession();
@@ -150,7 +215,7 @@ export async function signOutFirebase() {
 
 /**
  * P1-2(1) & P0-2(1): Validates image type/size, strips EXIF GPS/camera metadata via Canvas re-encoding,
- * and computes content SHA-256 hash before uploading to Cloud Storage.
+ * and computes content SHA-256 hash in parallel with hardware-accelerated bitmap decoding.
  */
 export async function processImageExifAndSha256(file: File): Promise<{
   cleanBlob: Blob;
@@ -168,63 +233,115 @@ export async function processImageExifAndSha256(file: File): Promise<{
     throw new Error('图片文件大小不能超过 10MB');
   }
 
-  const rawBuffer = await file.arrayBuffer();
-  const hashBuffer = await crypto.subtle.digest('SHA-256', rawBuffer);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const sha256 = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const shaPromise = file.arrayBuffer().then(async (rawBuffer) => {
+    const hashBuffer = await crypto.subtle.digest('SHA-256', rawBuffer);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  });
 
-  const bitmapUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = (err) => reject(err);
-      el.src = bitmapUrl;
-    });
-
-    const maxDim = 960;
-    let width = img.width || 640;
-    let height = img.height || 480;
-    if (width > maxDim || height > maxDim) {
-      if (width >= height) {
-        height = Math.round((height * maxDim) / width);
-        width = maxDim;
-      } else {
-        width = Math.round((width * maxDim) / height);
-        height = maxDim;
+  const decodeAndStripPromise = (async () => {
+    const maxDim = 896;
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(file);
+        try {
+          let width = bitmap.width || 640;
+          let height = bitmap.height || 480;
+          if (width > maxDim || height > maxDim) {
+            if (width >= height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas 2D context unavailable');
+          ctx.drawImage(bitmap, 0, 0, width, height);
+          const cleanBlob = await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob(
+              (b) => (b ? resolve(b) : reject(new Error('图片重编码失败'))),
+              'image/jpeg',
+              0.82
+            );
+          });
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('图片读取失败'));
+            reader.readAsDataURL(cleanBlob);
+          });
+          return { cleanBlob, dataUrl };
+        } finally {
+          bitmap.close();
+        }
+      } catch {
+        // Fallback to HTMLImageElement below
       }
     }
 
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Canvas 2D context unavailable');
+    const bitmapUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = (err) => reject(err);
+        el.src = bitmapUrl;
+      });
+
+      let width = img.width || 640;
+      let height = img.height || 480;
+      if (width > maxDim || height > maxDim) {
+        if (width >= height) {
+          height = Math.round((height * maxDim) / width);
+          width = maxDim;
+        } else {
+          width = Math.round((width * maxDim) / height);
+          height = maxDim;
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas 2D context unavailable');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      const cleanBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('图片重编码失败'))),
+          'image/jpeg',
+          0.82
+        );
+      });
+      return { cleanBlob, dataUrl };
+    } finally {
+      URL.revokeObjectURL(bitmapUrl);
     }
-    ctx.drawImage(img, 0, 0, width, height);
+  })();
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
-    const base64Data = dataUrl.split(',')[1] || '';
-    const cleanBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('图片重编码失败'))),
-        'image/jpeg',
-        0.84
-      );
-    });
+  const [sha256, { cleanBlob, dataUrl }] = await Promise.all([
+    shaPromise,
+    decodeAndStripPromise,
+  ]);
+  const base64Data = dataUrl.split(',')[1] || '';
 
-    return {
-      cleanBlob,
-      dataUrl,
-      base64Data,
-      mimeType: 'image/jpeg',
-      sha256,
-      exifStripped: true,
-    };
-  } finally {
-    URL.revokeObjectURL(bitmapUrl);
-  }
+  return {
+    cleanBlob,
+    dataUrl,
+    base64Data,
+    mimeType: 'image/jpeg',
+    sha256,
+    exifStripped: true,
+  };
 }
 
 export async function uploadCleanedImageToStorage(

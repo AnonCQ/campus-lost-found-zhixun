@@ -10,7 +10,7 @@ interface QrCodeSvgProps {
   size?: number;
 }
 
-export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({ payload, size = 148 }) => {
+export const QrCodeSvg: React.FC<QrCodeSvgProps> = React.memo(({ payload, size = 148 }) => {
   const gridSize = 21;
 
   // Check if cell (r, c) is part of the three 7x7 finder patterns
@@ -89,47 +89,56 @@ export const QrCodeSvg: React.FC<QrCodeSvgProps> = ({ payload, size = 148 }) => 
       {cells}
     </svg>
   );
-};
+});
 
 interface ResilientItemImageProps {
   src?: string;
   alt: string;
   category?: string;
   className?: string;
+  priority?: boolean;
 }
 
-export const ResilientItemImage: React.FC<ResilientItemImageProps> = ({
-  src,
-  alt,
-  category = '校园物品',
-  className = 'w-full h-44 object-cover',
-}) => {
-  const normalizedSrc = src ? src.replace(/^\/src\/assets\/images\//, '/images/') : '';
-  const [failed, setFailed] = useState(false);
+export const ResilientItemImage: React.FC<ResilientItemImageProps> = React.memo(
+  ({
+    src,
+    alt,
+    category = '校园物品',
+    className = 'w-full h-44 object-cover',
+    priority = false,
+  }) => {
+    const normalizedSrc = src ? src.replace(/^\/src\/assets\/images\//, '/images/') : '';
+    const [failed, setFailed] = useState(false);
 
-  useEffect(() => {
-    setFailed(false);
-  }, [normalizedSrc]);
+    useEffect(() => {
+      setFailed(false);
+    }, [normalizedSrc]);
 
-  if (!normalizedSrc || failed) {
+    if (!normalizedSrc || failed) {
+      return (
+        <div
+          className={`flex flex-col items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200/70 dark:from-slate-800 dark:to-slate-900 text-slate-500 p-4 ${className}`}
+        >
+          <Package className="w-7 h-7 text-slate-400 mb-1.5" />
+          <span className="text-xs font-medium text-slate-600 dark:text-slate-300 text-center line-clamp-1">
+            {alt}
+          </span>
+          <span className="text-[11px] text-slate-400 mt-0.5">{category}</span>
+        </div>
+      );
+    }
+
     return (
-      <div
-        className={`flex flex-col items-center justify-center bg-gradient-to-br from-slate-100 to-slate-200/70 text-slate-500 p-4 ${className}`}
-      >
-        <Package className="w-7 h-7 text-slate-400 mb-1.5" />
-        <span className="text-xs font-medium text-slate-600 text-center line-clamp-1">{alt}</span>
-        <span className="text-[11px] text-slate-400 mt-0.5">{category}</span>
-      </div>
+      <img
+        src={normalizedSrc}
+        alt={alt}
+        loading={priority ? 'eager' : 'lazy'}
+        decoding="async"
+        fetchPriority={priority ? 'high' : 'auto'}
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className={className}
+      />
     );
   }
-
-  return (
-    <img
-      src={normalizedSrc}
-      alt={alt}
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-      className={className}
-    />
-  );
-};
+);

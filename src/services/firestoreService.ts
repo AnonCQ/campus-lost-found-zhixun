@@ -19,6 +19,7 @@ import {
 import {
   db,
   ensureAnonymousOrActiveSession,
+  getCampusAuthHeaders,
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase';
@@ -86,6 +87,76 @@ function stripUndefined<T extends Record<string, any>>(obj: T): T {
   return cleaned as T;
 }
 
+// Lazy in-memory cache for 3072D image_embeddings so initial feed paint never downloads multi-MB vector payloads
+const clientEmbeddingsById = new Map<string, ImageEmbedding>();
+const clientEmbeddingsByShaAndModel = new Map<string, ImageEmbedding>();
+let clientEmbeddingsLoaded = false;
+let clientEmbeddingsLoadPromise: Promise<ImageEmbedding[]> | null = null;
+
+export function primeClientEmbeddingCache(input: ImageEmbedding | ImageEmbedding[] | undefined | null): void {
+  if (!input) return;
+  const list = Array.isArray(input) ? input : [input];
+  for (const emb of list) {
+    if (!emb || !emb.id) continue;
+    clientEmbeddingsById.set(emb.id, emb);
+    if (emb.sha256) {
+      const modelVer = emb.modelVersion || EMBEDDING_MODEL_VERSION;
+      clientEmbeddingsByShaAndModel.set(`${emb.sha256}_${modelVer}`, emb);
+    }
+  }
+}
+
+export function getCachedClientEmbeddings(): ImageEmbedding[] {
+  return Array.from(clientEmbeddingsById.values());
+}
+
+export async function ensureClientEmbeddingsLoaded(forceRefresh = false): Promise<ImageEmbedding[]> {
+  if (clientEmbeddingsLoaded && !forceRefresh && clientEmbeddingsById.size > 0) {
+    return getCachedClientEmbeddings();
+  }
+  if (clientEmbeddingsLoadPromise && !forceRefresh) {
+    return clientEmbeddingsLoadPromise;
+  }
+  clientEmbeddingsLoadPromise = (async () => {
+    await ensureAnonymousOrActiveSession();
+    try {
+      const embSnap = await getDocs(collection(db, 'image_embeddings'));
+      const embeddings = embSnap.docs.map((d) => d.data() as ImageEmbedding);
+      if (forceRefresh) {
+        clientEmbeddingsById.clear();
+        clientEmbeddingsByShaAndModel.clear();
+      }
+      primeClientEmbeddingCache(embeddings);
+      clientEmbeddingsLoaded = true;
+      return getCachedClientEmbeddings();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'image_embeddings');
+    }
+  })().finally(() => {
+    clientEmbeddingsLoadPromise = null;
+  });
+  return clientEmbeddingsLoadPromise;
+}
+
+function buildAuditLogEntry(
+  actor: UserProfile,
+  action: string,
+  targetId: string,
+  detail: string
+): AuditLog {
+  const id = `audit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  return {
+    id,
+    actorUid: actor.uid,
+    actorName: actor.displayName,
+    actorRole: actor.role,
+    action,
+    targetId,
+    detail: detail.slice(0, 950),
+    createdAt: new Date().toISOString(),
+  };
+}
+
 export async function fetchAllDataBundle(): Promise<{
   users: UserProfile[];
   items: LostFoundItem[];
@@ -102,7 +173,7 @@ export async function fetchAllDataBundle(): Promise<{
     const [
       usersSnap,
       itemsSnap,
-      embSnap,
+      embeddings,
       tasksSnap,
       matchesSnap,
       fbSnap,
@@ -112,7 +183,7 @@ export async function fetchAllDataBundle(): Promise<{
     ] = await Promise.all([
       getDocs(collection(db, 'users')),
       getDocs(collection(db, 'items')),
-      getDocs(collection(db, 'image_embeddings')),
+      ensureClientEmbeddingsLoaded(true),
       getDocs(collection(db, 'recognition_tasks')),
       getDocs(collection(db, 'matches')),
       getDocs(collection(db, 'match_feedback')),
@@ -125,7 +196,6 @@ export async function fetchAllDataBundle(): Promise<{
     const items = itemsSnap.docs
       .map((d) => d.data() as LostFoundItem)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    const embeddings = embSnap.docs.map((d) => d.data() as ImageEmbedding);
     const tasks = tasksSnap.docs
       .map((d) => d.data() as RecognitionTask)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -153,16 +223,21 @@ export async function fetchAllDataBundle(): Promise<{
 
 /**
  * Step 2: Calls the Node server's idempotent POST /api/seed endpoint to initialize or reset
- * the exact 12 deterministic demo items (6 lost + 6 found) and their 6 shared vectors.
+ * the deterministic demo items and their shared vectors. Reset mode requires an authenticated admin session.
  */
 export async function resetToDeterministic12DemoData(
   actor?: UserProfile,
-  mode: 'if_empty' | 'reset' = 'reset'
+  mode: 'if_empty' | 'reset' = 'if_empty'
 ): Promise<void> {
   await ensureAnonymousOrActiveSession();
+  const authHeaders = await getCampusAuthHeaders();
   const resp = await fetch(`${API_BASE}/api/seed`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    credentials: 'include',
     body: JSON.stringify({ mode, actor }),
   });
   if (!resp.ok) {
@@ -188,29 +263,18 @@ export async function recordAuditLog(
   detail: string
 ): Promise<void> {
   await ensureAnonymousOrActiveSession();
-  const id = `audit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const entry: AuditLog = {
-    id,
-    actorUid: actor.uid,
-    actorName: actor.displayName,
-    actorRole: actor.role,
-    action,
-    targetId,
-    detail: detail.slice(0, 950),
-    createdAt: new Date().toISOString(),
-  };
+  const entry = buildAuditLogEntry(actor, action, targetId, detail);
   try {
-    await setDoc(doc(db, 'audit_logs', id), stripUndefined(entry));
+    await setDoc(doc(db, 'audit_logs', entry.id), stripUndefined(entry));
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `audit_logs/${id}`);
+    handleFirestoreError(error, OperationType.CREATE, `audit_logs/${entry.id}`);
   }
 }
 
 /**
  * P0-2: Lookup cached embedding strictly by (sha256, modelVersion).
- * Document ID is derived deterministically from (imageHash, modelVersion) ONLY via getDeterministicEmbeddingId,
- * and we also query by (sha256, modelVersion) so an existing document for the same pair is ALWAYS reused
- * and a duplicate document is never created.
+ * Checks in-memory RAM cache first (<0.1ms), then deterministic Firestore ID / (sha256, modelVersion) query,
+ * and encodes via /api/embeddings/encode only on a true cache miss.
  */
 export async function getOrEncodeCachedEmbedding(params: {
   sha256: string;
@@ -223,17 +287,26 @@ export async function getOrEncodeCachedEmbedding(params: {
   categoryHint: string;
   colorHint: string;
 }): Promise<{ embedding: ImageEmbedding; cacheHit: boolean }> {
-  await ensureAnonymousOrActiveSession();
   const modelVersion = EMBEDDING_MODEL_VERSION;
   const embeddingId = getDeterministicEmbeddingId(params.sha256, modelVersion);
+  const memHit =
+    clientEmbeddingsById.get(embeddingId) ||
+    clientEmbeddingsByShaAndModel.get(`${params.sha256}_${modelVersion}`);
+  if (memHit && Array.isArray(memHit.vector) && memHit.vector.length > 0) {
+    return { embedding: memHit, cacheHit: true };
+  }
+
+  await ensureAnonymousOrActiveSession();
   const path = `image_embeddings/${embeddingId}`;
 
   try {
     // 1. Direct lookup by deterministic ID emb_${imageHash}_${modelVersion}
     const existingSnap = await getDoc(doc(db, 'image_embeddings', embeddingId));
     if (existingSnap.exists()) {
+      const found = existingSnap.data() as ImageEmbedding;
+      primeClientEmbeddingCache(found);
       return {
-        embedding: existingSnap.data() as ImageEmbedding,
+        embedding: found,
         cacheHit: true,
       };
     }
@@ -246,8 +319,10 @@ export async function getOrEncodeCachedEmbedding(params: {
     );
     const pairSnap = await getDocs(pairQuery);
     if (!pairSnap.empty) {
+      const found = pairSnap.docs[0].data() as ImageEmbedding;
+      primeClientEmbeddingCache(found);
       return {
-        embedding: pairSnap.docs[0].data() as ImageEmbedding,
+        embedding: found,
         cacheHit: true,
       };
     }
@@ -300,6 +375,8 @@ export async function getOrEncodeCachedEmbedding(params: {
     visualSummary: (data.visualSummary || `${params.categoryHint} · ${params.colorHint}`).slice(0, 200),
     createdAt: new Date().toISOString(),
   };
+
+  primeClientEmbeddingCache(newEmbedding);
 
   try {
     await setDoc(doc(db, 'image_embeddings', finalEmbeddingId), stripUndefined(newEmbedding));
@@ -378,14 +455,18 @@ export async function updateUserProfileInFirestore(
   return updated;
 }
 
+const pendingBrowsingHistoryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
 export async function recordUserBrowsingHistory(
   currentProfile: UserProfile,
   itemId: string
 ): Promise<UserProfile> {
-  await ensureAnonymousOrActiveSession();
   const prevIds = Array.isArray(currentProfile.browsedItemIds)
     ? currentProfile.browsedItemIds
     : [];
+  if (prevIds[0] === itemId) {
+    return currentProfile;
+  }
   const nextIds = [itemId, ...prevIds.filter((id) => id !== itemId)].slice(0, 30);
   const now = new Date().toISOString();
   const updated: UserProfile = {
@@ -393,17 +474,33 @@ export async function recordUserBrowsingHistory(
     browsedItemIds: nextIds,
     updatedAt: now,
   };
-  try {
-    await setDoc(doc(db, 'users', currentProfile.uid), stripUndefined(updated), { merge: true });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${currentProfile.uid}`);
-  }
+
+  const prevTimer = pendingBrowsingHistoryTimers.get(currentProfile.uid);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    pendingBrowsingHistoryTimers.delete(currentProfile.uid);
+    void (async () => {
+      try {
+        await ensureAnonymousOrActiveSession();
+        await setDoc(doc(db, 'users', currentProfile.uid), stripUndefined(updated), { merge: true });
+      } catch (error) {
+        console.warn('[Firestore] Debounced browsing history write warning:', error);
+      }
+    })();
+  }, 1200);
+  pendingBrowsingHistoryTimers.set(currentProfile.uid, timer);
+
   return updated;
 }
 
 export async function clearUserBrowsingHistory(
   currentProfile: UserProfile
 ): Promise<UserProfile> {
+  const prevTimer = pendingBrowsingHistoryTimers.get(currentProfile.uid);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    pendingBrowsingHistoryTimers.delete(currentProfile.uid);
+  }
   await ensureAnonymousOrActiveSession();
   const now = new Date().toISOString();
   const updated: UserProfile = {
@@ -658,28 +755,38 @@ export async function updateUserItemInFirestore(
   };
 
   try {
-    await setDoc(doc(db, 'items', item.id), stripUndefined(updatedItem));
+    const auditEntry = buildAuditLogEntry(
+      actor,
+      'ITEM_EDIT',
+      item.id,
+      `用户 [${actor.displayName}] 编辑帖子 [${updatedItem.title}]，地点=[${updatedItem.location}]，悬赏=[¥${updatedItem.rewardAmount || 0}]`
+    );
+    const editBatch = writeBatch(db);
+    editBatch.set(doc(db, 'items', item.id), stripUndefined(updatedItem));
+    editBatch.set(doc(db, 'audit_logs', auditEntry.id), stripUndefined(auditEntry));
+    await editBatch.commit();
+
     if (updatedItem.status !== 'delisted' && updatedItem.status !== 'returned') {
-      const bundle = await fetchAllDataBundle();
+      const [itemsSnap, matchesSnap, embeddings] = await Promise.all([
+        getDocs(collection(db, 'items')),
+        getDocs(collection(db, 'matches')),
+        ensureClientEmbeddingsLoaded(),
+      ]);
+      const allItems = itemsSnap.docs.map((d) => d.data() as LostFoundItem);
+      const allMatches = matchesSnap.docs.map((d) => d.data() as MatchRecord);
       const mergedItems = [
         updatedItem,
-        ...bundle.items.filter(
+        ...allItems.filter(
           (i) => i.id !== updatedItem.id && i.status !== 'delisted' && i.status !== 'returned'
         ),
       ];
       await runAndPersistMatchesForItem(
         updatedItem,
         mergedItems,
-        bundle.embeddings,
-        bundle.matches
+        embeddings,
+        allMatches
       );
     }
-    await recordAuditLog(
-      actor,
-      'ITEM_EDIT',
-      item.id,
-      `用户 [${actor.displayName}] 编辑帖子 [${updatedItem.title}]，地点=[${updatedItem.location}]，悬赏=[¥${updatedItem.rewardAmount || 0}]`
-    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `items/${item.id}`);
   }
@@ -701,8 +808,15 @@ export async function toggleUserItemListingStatus(
   };
 
   try {
+    const auditEntry = buildAuditLogEntry(
+      actor,
+      nextStatus === 'delisted' ? 'ITEM_USER_DELIST' : 'ITEM_USER_RELIST',
+      item.id,
+      `用户 [${actor.displayName}] 将帖子 [${item.title}] 状态变更为 ${nextStatus === 'delisted' ? '已下架 (delisted)' : '重新上架 (open)'}`
+    );
     const batch = writeBatch(db);
     batch.set(doc(db, 'items', item.id), stripUndefined(updatedItem));
+    batch.set(doc(db, 'audit_logs', auditEntry.id), stripUndefined(auditEntry));
     if (nextStatus === 'delisted') {
       const matchesToRemove = existingMatches.filter(
         (m) => m.lostItemId === item.id || m.foundItemId === item.id
@@ -715,27 +829,26 @@ export async function toggleUserItemListingStatus(
 
     // [G1] When an item transitions delisted -> open, recompute and re-persist its >= 58.0 matches
     if (nextStatus === 'open') {
-      const bundle = await fetchAllDataBundle();
+      const [itemsSnap, matchesSnap, embeddings] = await Promise.all([
+        getDocs(collection(db, 'items')),
+        getDocs(collection(db, 'matches')),
+        ensureClientEmbeddingsLoaded(),
+      ]);
+      const allItems = itemsSnap.docs.map((d) => d.data() as LostFoundItem);
+      const allMatches = matchesSnap.docs.map((d) => d.data() as MatchRecord);
       const mergedItems = [
         updatedItem,
-        ...bundle.items.filter(
+        ...allItems.filter(
           (i) => i.id !== updatedItem.id && i.status !== 'delisted' && i.status !== 'returned'
         ),
       ];
       await runAndPersistMatchesForItem(
         updatedItem,
         mergedItems,
-        bundle.embeddings,
-        bundle.matches
+        embeddings,
+        allMatches
       );
     }
-
-    await recordAuditLog(
-      actor,
-      nextStatus === 'delisted' ? 'ITEM_USER_DELIST' : 'ITEM_USER_RELIST',
-      item.id,
-      `用户 [${actor.displayName}] 将帖子 [${item.title}] 状态变更为 ${nextStatus === 'delisted' ? '已下架 (delisted)' : '重新上架 (open)'}`
-    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `items/${item.id}`);
   }
@@ -744,7 +857,7 @@ export async function toggleUserItemListingStatus(
 
 /**
  * Creates a new Lost/Found item, creates its RecognitionTask (pending -> running -> succeeded/failed),
- * encodes or reuses its SHA-256 embedding, and triggers 3-way recall matching.
+ * encodes or reuses its SHA-256 embedding (or pre-warmed AI result from photo selection), and triggers 3-way recall matching.
  */
 export async function publishItemWithRecognitionWorkflow(params: {
   draftItemId?: string;
@@ -770,21 +883,41 @@ export async function publishItemWithRecognitionWorkflow(params: {
   base64Image?: string;
   mimeType?: string;
   actor: UserProfile;
+  knownItems?: LostFoundItem[];
+  prewarmedRecognition?: Record<string, any> | null;
+  prewarmedEmbedding?: { embedding: ImageEmbedding; cacheHit: boolean } | null;
   onTaskStatusChange?: (status: RecognitionTask['status'], task: RecognitionTask) => void;
-}): Promise<{ item: LostFoundItem; task: RecognitionTask; cacheHit: boolean }> {
+}): Promise<{
+  item: LostFoundItem;
+  task: RecognitionTask;
+  cacheHit: boolean;
+  embedding?: ImageEmbedding;
+}> {
   await ensureAnonymousOrActiveSession();
   const plannedReward =
     params.type === 'lost' && typeof params.rewardAmount === 'number'
       ? Math.max(0, Math.min(9999, Math.round(params.rewardAmount)))
       : 0;
   if (params.type === 'lost' && plannedReward > 0) {
-    const actorSnap = await getDoc(doc(db, 'users', params.actor.uid)).catch(() => null);
-    const liveActor = actorSnap?.exists() ? (actorSnap.data() as UserProfile) : params.actor;
-    const availableBalance = getAvailableWalletBalance(liveActor);
-    if (plannedReward > availableBalance) {
-      throw new Error(
-        `悬赏金额（¥${plannedReward}）超出当前钱包可用余额（¥${availableBalance}），请调低悬赏金额后再发布`
-      );
+    const availableFromActor = getAvailableWalletBalance(params.actor);
+    if (plannedReward > availableFromActor) {
+      const actorSnap = await getDoc(doc(db, 'users', params.actor.uid)).catch(() => null);
+      const liveActor = actorSnap?.exists() ? (actorSnap.data() as UserProfile) : params.actor;
+      const availableBalance = getAvailableWalletBalance(liveActor);
+      if (plannedReward > availableBalance) {
+        throw new Error(
+          `悬赏金额（¥${plannedReward}）超出当前钱包可用余额（¥${availableBalance}），请调低悬赏金额后再发布`
+        );
+      }
+    } else {
+      const actorSnap = await getDoc(doc(db, 'users', params.actor.uid)).catch(() => null);
+      const liveActor = actorSnap?.exists() ? (actorSnap.data() as UserProfile) : params.actor;
+      const availableBalance = getAvailableWalletBalance(liveActor);
+      if (plannedReward > availableBalance) {
+        throw new Error(
+          `悬赏金额（¥${plannedReward}）超出当前钱包可用余额（¥${availableBalance}），请调低悬赏金额后再发布`
+        );
+      }
     }
   }
 
@@ -795,15 +928,49 @@ export async function publishItemWithRecognitionWorkflow(params: {
       ? params.draftItemId
       : `item_${params.type}_${Date.now()}`;
 
+  const lookupExistingItemEmbedding = async (
+    target: LostFoundItem
+  ): Promise<ImageEmbedding | undefined> => {
+    const candEmbId =
+      target.embeddingId ||
+      (target.imageSha256
+        ? getDeterministicEmbeddingId(target.imageSha256, EMBEDDING_MODEL_VERSION)
+        : '');
+    if (!candEmbId) return undefined;
+    const memEmb = clientEmbeddingsById.get(candEmbId);
+    if (memEmb) return memEmb;
+    try {
+      const snap = await getDoc(doc(db, 'image_embeddings', candEmbId));
+      if (snap.exists()) {
+        const found = snap.data() as ImageEmbedding;
+        primeClientEmbeddingCache(found);
+        return found;
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   // Check-before-create guard: prevent duplicate items if a stalled publish already created the doc
   try {
-    const directSnap = await getDoc(doc(db, 'items', itemId));
-    if (directSnap.exists()) {
-      const existingData = directSnap.data() as LostFoundItem;
+    const knownExisting = params.knownItems?.find((it) => it.id === itemId);
+    let existingData: LostFoundItem | undefined = knownExisting;
+    if (!existingData) {
+      const directSnap = await getDoc(doc(db, 'items', itemId));
+      if (directSnap.exists()) {
+        existingData = directSnap.data() as LostFoundItem;
+      }
+    }
+
+    if (existingData) {
       if (existingData.recognitionStatus === 'succeeded' || existingData.status === 'matching') {
-        const existingTaskSnap = existingData.recognitionTaskId
-          ? await getDoc(doc(db, 'recognition_tasks', existingData.recognitionTaskId))
-          : null;
+        const [existingTaskSnap, existingEmb] = await Promise.all([
+          existingData.recognitionTaskId
+            ? getDoc(doc(db, 'recognition_tasks', existingData.recognitionTaskId))
+            : Promise.resolve(null),
+          lookupExistingItemEmbedding(existingData),
+        ]);
         return {
           item: existingData,
           task: (existingTaskSnap?.data() as RecognitionTask) || {
@@ -816,31 +983,38 @@ export async function publishItemWithRecognitionWorkflow(params: {
             createdAt: existingData.createdAt,
           },
           cacheHit: true,
+          embedding: existingEmb,
         };
       }
     } else {
-      // Also check if the same user already created a non-delisted item with the exact same title & type in the last 5 minutes
-      const ownerQuery = query(
-        collection(db, 'items'),
-        where('ownerUid', '==', params.actor.uid)
-      );
-      const ownerSnap = await getDocs(ownerQuery);
       const fiveMinsAgo = Date.now() - 5 * 60 * 1000;
-      const recentDup = ownerSnap.docs
-        .map((d) => d.data() as LostFoundItem)
-        .find(
-          (it) =>
-            !it.isSeededDemo &&
-            it.status !== 'delisted' &&
-            it.type === params.type &&
-            it.title.trim() === cleanTitle &&
-            new Date(it.createdAt).getTime() >= fiveMinsAgo
+      let candidateOwnerItems: LostFoundItem[];
+      if (Array.isArray(params.knownItems) && params.knownItems.length > 0) {
+        candidateOwnerItems = params.knownItems.filter((it) => it.ownerUid === params.actor.uid);
+      } else {
+        const ownerQuery = query(
+          collection(db, 'items'),
+          where('ownerUid', '==', params.actor.uid)
         );
+        const ownerSnap = await getDocs(ownerQuery);
+        candidateOwnerItems = ownerSnap.docs.map((d) => d.data() as LostFoundItem);
+      }
+      const recentDup = candidateOwnerItems.find(
+        (it) =>
+          !it.isSeededDemo &&
+          it.status !== 'delisted' &&
+          it.type === params.type &&
+          it.title.trim() === cleanTitle &&
+          new Date(it.createdAt).getTime() >= fiveMinsAgo
+      );
       if (recentDup) {
         if (recentDup.recognitionStatus === 'succeeded' || recentDup.status === 'matching') {
-          const existingTaskSnap = recentDup.recognitionTaskId
-            ? await getDoc(doc(db, 'recognition_tasks', recentDup.recognitionTaskId))
-            : null;
+          const [existingTaskSnap, existingEmb] = await Promise.all([
+            recentDup.recognitionTaskId
+              ? getDoc(doc(db, 'recognition_tasks', recentDup.recognitionTaskId))
+              : Promise.resolve(null),
+            lookupExistingItemEmbedding(recentDup),
+          ]);
           return {
             item: recentDup,
             task: (existingTaskSnap?.data() as RecognitionTask) || {
@@ -853,9 +1027,9 @@ export async function publishItemWithRecognitionWorkflow(params: {
               createdAt: recentDup.createdAt,
             },
             cacheHit: true,
+            embedding: existingEmb,
           };
         }
-        // Reuse the existing stalled item's ID so retry updates in place rather than duplicating
         itemId = recentDup.id;
       }
     }
@@ -911,7 +1085,7 @@ export async function publishItemWithRecognitionWorkflow(params: {
     storagePath: params.storagePath || '',
     imageSha256: sha,
     recognitionTaskId: taskId,
-    recognitionStatus: 'pending',
+    recognitionStatus: 'running',
     modelVersion: RECOGNITION_MODEL_VERSION,
     status: 'open',
     ownerUid: params.actor.uid,
@@ -924,55 +1098,68 @@ export async function publishItemWithRecognitionWorkflow(params: {
     updatedAt: now,
   };
 
-  try {
-    await setDoc(doc(db, 'recognition_tasks', taskId), stripUndefined(initialTask));
-    await setDoc(doc(db, 'items', itemId), stripUndefined(initialItem));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `items/${itemId}`);
-  }
   params.onTaskStatusChange?.('pending', initialTask);
 
   const runningTask: RecognitionTask = {
     ...initialTask,
     status: 'running',
-    updatedAt: new Date().toISOString(),
+    updatedAt: now,
   };
-  try {
-    await setDoc(doc(db, 'recognition_tasks', taskId), stripUndefined(runningTask));
-    await updateDoc(doc(db, 'items', itemId), {
-      recognitionStatus: 'running',
-      updatedAt: runningTask.updatedAt,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `recognition_tasks/${taskId}`);
+
+  const hasPrewarmedRecog = Boolean(
+    params.prewarmedRecognition &&
+      (params.prewarmedRecognition.mappedCampusCategory || params.prewarmedRecognition.rawModelClass)
+  );
+  const hasImageInput = Boolean(params.base64Image || params.imageUrl);
+  const hasPrewarmedEmb = Boolean(!hasImageInput || params.prewarmedEmbedding?.embedding);
+
+  // If AI wasn't pre-warmed yet, persist running status in a single atomic batch before awaiting AI
+  if (!hasPrewarmedRecog || !hasPrewarmedEmb) {
+    try {
+      const startBatch = writeBatch(db);
+      startBatch.set(doc(db, 'recognition_tasks', taskId), stripUndefined(runningTask));
+      startBatch.set(doc(db, 'items', itemId), stripUndefined(initialItem));
+      await startBatch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `items/${itemId}`);
+    }
   }
   params.onTaskStatusChange?.('running', runningTask);
 
   const tStart = performance.now();
   try {
-    const hasImageInput = Boolean(params.base64Image || params.imageUrl);
     const [recogSettled, embSettled] = await Promise.allSettled([
-      fetchWithTimeout(
-        `${API_BASE}/api/tasks/recognize`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            taskId,
-            itemId,
-            idempotencyKey,
-            base64Image: params.base64Image,
-            mimeType: params.mimeType,
-            imageUrl: params.imageUrl,
-            title: params.title,
-            description: params.description,
-            userCategoryHint: params.campusCategory,
+      hasPrewarmedRecog
+        ? Promise.resolve(params.prewarmedRecognition as Record<string, any>)
+        : fetchWithTimeout(
+            `${API_BASE}/api/tasks/recognize`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                taskId,
+                itemId,
+                idempotencyKey,
+                base64Image: params.base64Image,
+                mimeType: params.mimeType,
+                imageUrl: params.imageUrl,
+                title: params.title,
+                description: params.description,
+                userCategoryHint: params.campusCategory,
+              }),
+            },
+            12000
+          ).then(async (r) => {
+            if (!r.ok) {
+              throw new Error(`HTTP ${r.status}`);
+            }
+            return (await r.json().catch(() => ({}))) as Record<string, any>;
           }),
-        },
-        12000
-      ),
-      hasImageInput
-        ? getOrEncodeCachedEmbedding({
+      !hasImageInput
+        ? Promise.resolve(null)
+        : params.prewarmedEmbedding?.embedding
+        ? Promise.resolve(params.prewarmedEmbedding)
+        : getOrEncodeCachedEmbedding({
             sha256: sha,
             itemId,
             base64Image: params.base64Image,
@@ -982,20 +1169,34 @@ export async function publishItemWithRecognitionWorkflow(params: {
             description: params.description,
             categoryHint: params.campusCategory,
             colorHint: params.color,
-          })
-        : Promise.resolve(null),
+          }),
     ]);
 
-    if (recogSettled.status === 'rejected') {
-      throw recogSettled.reason;
-    }
-    const recogResp = recogSettled.value;
-    if (!recogResp.ok) {
-      const errBody = await recogResp.json().catch(() => ({}));
-      throw new Error(errBody.error || `识别服务返回状态码 ${recogResp.status}`);
+    let recogData: Record<string, any> = {};
+    if (recogSettled.status === 'fulfilled' && recogSettled.value) {
+      recogData = recogSettled.value;
+    } else {
+      const reasonText =
+        recogSettled.status === 'rejected'
+          ? recogSettled.reason instanceof Error
+            ? recogSettled.reason.message
+            : String(recogSettled.reason)
+          : '识别响应为空';
+      recogData = {
+        modelVersion: RECOGNITION_MODEL_VERSION,
+        recognitionSource: 'fallback',
+        isFallback: true,
+        fallbackReason: `识别接口超时或降级 (${reasonText.slice(0, 120)})，已使用表单类别与特征向量继续完成发布与召回`,
+        rawModelClass: 'unknown',
+        mappedCampusCategory: params.campusCategory,
+        confidence: 0.5,
+        bbox: [0, 0, 0, 0],
+        color: params.color || '未知',
+        brand: params.brand || '',
+        keywords: [],
+      };
     }
 
-    const recogData = await recogResp.json();
     const latencyMs = Math.round(recogData.latencyMs || performance.now() - tStart);
     const mappedCat: CampusCategory =
       recogData.mappedCampusCategory || params.campusCategory || 'unknown';
@@ -1011,6 +1212,9 @@ export async function publishItemWithRecognitionWorkflow(params: {
         : '数码电子';
 
     const embResult = embSettled.status === 'fulfilled' ? embSettled.value : null;
+    if (embResult?.embedding) {
+      primeClientEmbeddingCache(embResult.embedding);
+    }
     const embErrorMsg =
       embSettled.status === 'rejected'
         ? embSettled.reason instanceof Error
@@ -1018,6 +1222,7 @@ export async function publishItemWithRecognitionWorkflow(params: {
           : String(embSettled.reason)
         : undefined;
 
+    const doneAt = new Date().toISOString();
     const succeededTask: RecognitionTask = {
       ...runningTask,
       status: embErrorMsg ? 'failed' : 'succeeded',
@@ -1051,7 +1256,7 @@ export async function publishItemWithRecognitionWorkflow(params: {
       latencyMs,
       cacheHit: Boolean(embResult?.cacheHit),
       embeddingId: embResult?.embedding?.id,
-      updatedAt: new Date().toISOString(),
+      updatedAt: doneAt,
     };
 
     const updatedItem: LostFoundItem = {
@@ -1073,21 +1278,30 @@ export async function publishItemWithRecognitionWorkflow(params: {
       visualDescription: succeededTask.visualDescription,
       latencyMs,
       status: 'matching',
-      updatedAt: succeededTask.updatedAt,
+      updatedAt: doneAt,
     };
 
-    await setDoc(doc(db, 'recognition_tasks', taskId), stripUndefined(succeededTask));
-    await setDoc(doc(db, 'items', itemId), stripUndefined(updatedItem));
-    params.onTaskStatusChange?.(succeededTask.status, succeededTask);
-
-    await recordAuditLog(
+    const auditEntry = buildAuditLogEntry(
       params.actor,
       'ITEM_PUBLISH_AND_RECOGNIZE',
       itemId,
       `发布${params.type === 'lost' ? '失物' : '拾物'} [${updatedItem.title}]，识别来源=[${succeededTask.isFallback ? 'Fallback降级' : `${GEMINI_MODEL}模型`}]，原始类 [${succeededTask.rawModelClass}] -> 校园类 [${updatedItem.campusCategory}]，置信度=${((succeededTask.confidence || 0) * 100).toFixed(1)}%，特征缓存命中=${Boolean(embResult?.cacheHit)}`
     );
 
-    return { item: updatedItem, task: succeededTask, cacheHit: Boolean(embResult?.cacheHit) };
+    const finalBatch = writeBatch(db);
+    finalBatch.set(doc(db, 'recognition_tasks', taskId), stripUndefined(succeededTask));
+    finalBatch.set(doc(db, 'items', itemId), stripUndefined(updatedItem));
+    finalBatch.set(doc(db, 'audit_logs', auditEntry.id), stripUndefined(auditEntry));
+    await finalBatch.commit();
+
+    params.onTaskStatusChange?.(succeededTask.status, succeededTask);
+
+    return {
+      item: updatedItem,
+      task: succeededTask,
+      cacheHit: Boolean(embResult?.cacheHit),
+      embedding: embResult?.embedding,
+    };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     const failedTask: RecognitionTask = {
@@ -1098,11 +1312,17 @@ export async function publishItemWithRecognitionWorkflow(params: {
       updatedAt: new Date().toISOString(),
     };
     try {
-      await setDoc(doc(db, 'recognition_tasks', taskId), stripUndefined(failedTask));
-      await updateDoc(doc(db, 'items', itemId), {
-        recognitionStatus: 'failed',
-        updatedAt: failedTask.updatedAt,
-      });
+      const failBatch = writeBatch(db);
+      failBatch.set(doc(db, 'recognition_tasks', taskId), stripUndefined(failedTask));
+      failBatch.set(
+        doc(db, 'items', itemId),
+        stripUndefined({
+          ...initialItem,
+          recognitionStatus: 'failed',
+          updatedAt: failedTask.updatedAt,
+        })
+      );
+      await failBatch.commit();
     } catch (fsErr) {
       handleFirestoreError(fsErr, OperationType.UPDATE, `recognition_tasks/${taskId}`);
     }
@@ -1268,7 +1488,11 @@ export async function runAndPersistMatchesForItem(
       },
     };
   }
-  const oppositeItems = allItems.filter(
+  const combinedItems = [
+    targetItem,
+    ...allItems.filter((it) => it.id !== targetItem.id),
+  ];
+  const oppositeItems = combinedItems.filter(
     (it) =>
       it.type !== targetItem.type &&
       it.status !== 'delisted' &&
@@ -1276,10 +1500,49 @@ export async function runAndPersistMatchesForItem(
   );
   const embByItemId = new Map<string, ImageEmbedding>();
   const embById = new Map<string, ImageEmbedding>(allEmbeddings.map((e) => [e.id, e]));
+  const embBySha = new Map<string, ImageEmbedding>(
+    allEmbeddings.filter((e) => Boolean(e.sha256)).map((e) => [e.sha256, e])
+  );
+  const embByDirectItemId = new Map<string, ImageEmbedding>(
+    allEmbeddings.filter((e) => Boolean(e.itemId)).map((e) => [e.itemId!, e])
+  );
 
-  for (const it of allItems) {
+  for (const it of combinedItems) {
+    let resolved: ImageEmbedding | undefined;
     if (it.embeddingId && embById.has(it.embeddingId)) {
-      embByItemId.set(it.id, embById.get(it.embeddingId)!);
+      resolved = embById.get(it.embeddingId);
+    } else if (embByDirectItemId.has(it.id)) {
+      resolved = embByDirectItemId.get(it.id);
+    } else if (it.imageSha256 && embBySha.has(it.imageSha256)) {
+      resolved = embBySha.get(it.imageSha256);
+    } else if (it.imageSha256) {
+      const detId = getDeterministicEmbeddingId(it.imageSha256, EMBEDDING_MODEL_VERSION);
+      if (embById.has(detId)) {
+        resolved = embById.get(detId);
+      }
+    }
+    if (resolved) {
+      embByItemId.set(it.id, resolved);
+    }
+  }
+
+  // Fallback direct Firestore lookup if targetItem's newly created embedding was not yet in allEmbeddings snapshot
+  if (!embByItemId.has(targetItem.id)) {
+    const candidateEmbId =
+      targetItem.embeddingId ||
+      (targetItem.imageSha256
+        ? getDeterministicEmbeddingId(targetItem.imageSha256, EMBEDDING_MODEL_VERSION)
+        : '');
+    if (candidateEmbId) {
+      try {
+        const directEmbSnap = await getDoc(doc(db, 'image_embeddings', candidateEmbId));
+        if (directEmbSnap.exists()) {
+          const directEmb = directEmbSnap.data() as ImageEmbedding;
+          embByItemId.set(targetItem.id, directEmb);
+        }
+      } catch {
+        // Proceed if lookup fails
+      }
     }
   }
 
@@ -1291,6 +1554,7 @@ export async function runAndPersistMatchesForItem(
     'three_way_rerank'
   );
 
+  const itemsById = new Map<string, LostFoundItem>(combinedItems.map((it) => [it.id, it]));
   const existingById = new Map(existingMatches.map((m) => [m.id, m]));
   const now = new Date().toISOString();
   const persisted: MatchRecord[] = [];
@@ -1328,6 +1592,60 @@ export async function runAndPersistMatchesForItem(
       batch.set(doc(db, 'matches', matchId), stripUndefined(record));
       persisted.push(record);
       persistedIds.add(matchId);
+
+      // P1-3: Persist bilateral match notifications in Firestore for BOTH participants when a new match is discovered
+      if (!prev) {
+        const lostItem = itemsById.get(ev.lostItemId);
+        const foundItem = itemsById.get(ev.foundItemId);
+        if (
+          lostItem &&
+          foundItem &&
+          lostItem.ownerUid &&
+          foundItem.ownerUid &&
+          lostItem.ownerUid !== foundItem.ownerUid
+        ) {
+          const cleanLostOwnerName =
+            (lostItem.ownerName || '失主同学').replace(/\s*\(.*?\)/g, '').slice(0, 80) || '失主同学';
+          const cleanFoundOwnerName =
+            (foundItem.ownerName || '拾主同学').replace(/\s*\(.*?\)/g, '').slice(0, 80) || '拾主同学';
+
+          const notifyLostId = `msg_match_${matchId}_lost`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          const notifyFoundId = `msg_match_${matchId}_found`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+
+          const msgToLostOwner: MessageRecord = {
+            id: notifyLostId,
+            itemId: lostItem.id,
+            itemTitle: lostItem.title.slice(0, 150),
+            senderUid: foundItem.ownerUid,
+            senderName: cleanFoundOwnerName,
+            senderRole: 'student',
+            receiverUid: lostItem.ownerUid,
+            content: `【系统匹配提醒】您的失物《${lostItem.title}》与拾物《${foundItem.title}》多模态匹配度达 ${ev.totalScore.toFixed(0)}%，请点击核对并联系对方同学。`.slice(
+              0,
+              950
+            ),
+            createdAt: now,
+          };
+
+          const msgToFoundOwner: MessageRecord = {
+            id: notifyFoundId,
+            itemId: foundItem.id,
+            itemTitle: foundItem.title.slice(0, 150),
+            senderUid: lostItem.ownerUid,
+            senderName: cleanLostOwnerName,
+            senderRole: 'student',
+            receiverUid: foundItem.ownerUid,
+            content: `【系统匹配提醒】您的拾物《${foundItem.title}》与失物《${lostItem.title}》多模态匹配度达 ${ev.totalScore.toFixed(0)}%，请点击核对并联系对方同学。`.slice(
+              0,
+              950
+            ),
+            createdAt: now,
+          };
+
+          batch.set(doc(db, 'messages', notifyLostId), stripUndefined(msgToLostOwner));
+          batch.set(doc(db, 'messages', notifyFoundId), stripUndefined(msgToFoundOwner));
+        }
+      }
     }
 
     for (const oldMatch of existingMatches) {
@@ -1569,21 +1887,24 @@ export async function createClaimRequest(params: {
   };
 
   try {
-    await setDoc(doc(db, 'claims', claimId), stripUndefined(claim));
-    await updateDoc(doc(db, 'items', params.item.id), {
-      status: 'claiming',
-      updatedAt: now,
-    });
     const modeDesc =
       handoverMode === 'service_center'
         ? '寄存服务中心（行政楼 105 室）找老师领取'
         : '双方自行约定当面交接';
-    await recordAuditLog(
+    const auditEntry = buildAuditLogEntry(
       params.actor,
       existingClaim ? 'CLAIM_RESUBMIT' : 'CLAIM_SUBMIT',
       claimId,
       `${existingClaim ? '补充特征重新提交' : '提交'}${claimType === 'return_lost' ? '失物归还线索' : '拾物认领申请'} [${params.item.title}]，交付方式：${modeDesc}，等待对方确认。`
     );
+    const claimBatch = writeBatch(db);
+    claimBatch.set(doc(db, 'claims', claimId), stripUndefined(claim));
+    claimBatch.update(doc(db, 'items', params.item.id), {
+      status: 'claiming',
+      updatedAt: now,
+    });
+    claimBatch.set(doc(db, 'audit_logs', auditEntry.id), stripUndefined(auditEntry));
+    await claimBatch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `claims/${claimId}`);
   }
@@ -1751,249 +2072,35 @@ export async function updateClaimHandoverMode(
 
 export async function verifyHandoverCodeAndComplete(
   claim: ClaimRecord,
-  item: LostFoundItem | undefined,
+  _item: LostFoundItem | undefined,
   inputCode: string,
-  actor: UserProfile
+  _actor: UserProfile
 ): Promise<void> {
   await ensureAnonymousOrActiveSession();
   if (claim.status === 'completed') {
     throw new Error('该交接单已完成核销，无需重复操作');
   }
-
-  let targetItem = item;
-  if (!targetItem) {
-    const itemSnap = await getDoc(doc(db, 'items', claim.itemId));
-    if (itemSnap.exists()) {
-      targetItem = itemSnap.data() as LostFoundItem;
-    }
+  const cleanCode = String(inputCode || '').trim();
+  if (!cleanCode) {
+    throw new Error('请输入 6 位交接核验码');
   }
 
-  const { claimType, loserUid, finderUid } = resolveClaimRoleActors(claim, targetItem);
-  const isAdmin = actor.role === 'admin';
-  // [P0-1] & [P0-2] Only the physical holder (finderUid, never loserUid) or a campus admin can verify the 6-digit code
-  const canVerify =
-    isAdmin || Boolean(finderUid && actor.uid === finderUid && actor.uid !== loserUid);
-  if (!canVerify) {
-    throw new Error('权限不足：仅实物持有人（拾主）或值班管理员可输入交接码完成核销');
-  }
-  if (inputCode.trim() !== claim.handoverCode.trim()) {
-    throw new Error('输入的 6 位交接核验码不正确，请与失主当面核对后重试');
-  }
-
-  const now = new Date().toISOString();
-
-  try {
-    // 1. Discover paired opposite item & active matches ([P0-3] & [P0-4])
-    let pairedOppositeItem: LostFoundItem | null = null;
-    let winningMatch: MatchRecord | null = null;
-    const relatedMatchesMap = new Map<string, MatchRecord>();
-
-    if (targetItem) {
-      const primaryMatchField = targetItem.type === 'found' ? 'foundItemId' : 'lostItemId';
-      const primaryMatchSnap = await getDocs(
-        query(collection(db, 'matches'), where(primaryMatchField, '==', targetItem.id))
-      );
-      for (const d of primaryMatchSnap.docs) {
-        const m = d.data() as MatchRecord;
-        relatedMatchesMap.set(m.id, m);
-      }
-      if (claim.matchId && !relatedMatchesMap.has(claim.matchId)) {
-        const explicitSnap = await getDoc(doc(db, 'matches', claim.matchId));
-        if (explicitSnap.exists()) {
-          const em = explicitSnap.data() as MatchRecord;
-          relatedMatchesMap.set(em.id, em);
-        }
-      }
-
-      const validMatches = Array.from(relatedMatchesMap.values())
-        .filter(
-          (m) =>
-            m.status !== 'excluded' &&
-            m.totalScore >= DEFAULT_MATCHING_CONFIG.decisionThreshold
-        )
-        .sort((a, b) => b.totalScore - a.totalScore);
-
-      const expectedOppositeOwnerUid = targetItem.type === 'found' ? loserUid : finderUid;
-      for (const candMatch of validMatches) {
-        const oppId =
-          targetItem.type === 'found' ? candMatch.lostItemId : candMatch.foundItemId;
-        const oppSnap = await getDoc(doc(db, 'items', oppId));
-        if (!oppSnap.exists()) continue;
-        const oppData = oppSnap.data() as LostFoundItem;
-        if (oppData.ownerUid === expectedOppositeOwnerUid) {
-          pairedOppositeItem = oppData;
-          winningMatch = candMatch;
-          if (candMatch.id === claim.matchId) break;
-          break;
-        }
-      }
-
-      if (pairedOppositeItem) {
-        const secondaryMatchField =
-          pairedOppositeItem.type === 'found' ? 'foundItemId' : 'lostItemId';
-        const secondarySnap = await getDocs(
-          query(
-            collection(db, 'matches'),
-            where(secondaryMatchField, '==', pairedOppositeItem.id)
-          )
-        );
-        for (const d of secondarySnap.docs) {
-          const m = d.data() as MatchRecord;
-          relatedMatchesMap.set(m.id, m);
-        }
-      }
-    }
-
-    // 2. [P0-3] Closed-Loop Dual-Sided Bounty Settlement (deduct loserUid expense + credit finderUid income)
-    const lostItemForBounty =
-      targetItem?.type === 'lost' ? targetItem : pairedOppositeItem;
-    const realRewardAmount = lostItemForBounty
-      ? Math.max(0, Math.round(Number(lostItemForBounty.rewardAmount) || 0))
-      : 0;
-
-    if (
-      !claim.bountySettled &&
-      realRewardAmount > 0 &&
-      loserUid &&
-      finderUid &&
-      loserUid !== finderUid
-    ) {
-      const [loserSnap, finderSnap] = await Promise.all([
-        getDoc(doc(db, 'users', loserUid)),
-        getDoc(doc(db, 'users', finderUid)),
-      ]);
-      const loserProfile: UserProfile | null = loserSnap.exists()
-        ? (loserSnap.data() as UserProfile)
-        : actor.uid === loserUid
-        ? actor
-        : null;
-      const finderProfile: UserProfile | null = finderSnap.exists()
-        ? (finderSnap.data() as UserProfile)
-        : actor.uid === finderUid
-        ? actor
-        : null;
-
-      if (!loserProfile) {
-        throw new Error('未找到失主账户资料，无法完成悬赏金扣款核销');
-      }
-      const loserAvailable = getAvailableWalletBalance(loserProfile);
-      if (loserAvailable < realRewardAmount) {
-        throw new Error(
-          `失主钱包当前可用余额（¥${loserAvailable}）不足以支付悬赏金（¥${realRewardAmount}），请失主核实余额后再核销`
-        );
-      }
-
-      const loserCleanName = loserProfile.displayName.replace(/\s*\(.*?\)/g, '') || '失主同学';
-      const finderCleanName =
-        finderProfile?.displayName.replace(/\s*\(.*?\)/g, '') || '拾主同学';
-
-      await recordBountyWalletTransaction(loserProfile, {
-        title: `归还核销《${lostItemForBounty!.title}》支付悬赏赏金`,
-        type: 'expense',
-        amount: realRewardAmount,
-        itemId: lostItemForBounty!.id,
-        counterpartyName: finderCleanName,
-      });
-
-      if (finderProfile) {
-        await recordBountyWalletTransaction(finderProfile, {
-          title: `完成《${(targetItem || lostItemForBounty)!.title}》当面归还领取悬赏赏金`,
-          type: 'income',
-          amount: realRewardAmount,
-          itemId: (targetItem || lostItemForBounty)!.id,
-          counterpartyName: loserCleanName,
-        });
-      }
-    }
-
-    // 3. Atomic batch update for completed claim, returned item(s), match status cleanup, and competing claims
-    const batch = writeBatch(db);
-    const updatedClaim: ClaimRecord = {
-      ...claim,
-      claimType,
-      loserUid,
-      finderUid,
-      status: 'completed',
-      bountySettled: true,
-      updatedAt: now,
-    };
-    batch.set(doc(db, 'claims', claim.id), stripUndefined(updatedClaim));
-
-    if (targetItem) {
-      batch.update(doc(db, 'items', targetItem.id), {
-        status: 'returned',
-        updatedAt: now,
-      });
-    }
-    if (
-      pairedOppositeItem &&
-      pairedOppositeItem.id !== targetItem?.id &&
-      pairedOppositeItem.status !== 'delisted' &&
-      pairedOppositeItem.status !== 'returned'
-    ) {
-      batch.update(doc(db, 'items', pairedOppositeItem.id), {
-        status: 'returned',
-        updatedAt: now,
-      });
-    }
-
-    // Confirm the winning match and remove stale candidate match alerts for returned items
-    for (const m of relatedMatchesMap.values()) {
-      if (winningMatch && m.id === winningMatch.id) {
-        batch.set(
-          doc(db, 'matches', m.id),
-          stripUndefined({
-            ...m,
-            status: 'confirmed',
-            updatedAt: now,
-          })
-        );
-      } else if (m.status === 'candidate') {
-        batch.delete(doc(db, 'matches', m.id));
-      }
-    }
-
-    // Auto-close any competing active claims on targetItem or pairedOppositeItem
-    const affectedItemIds = Array.from(
-      new Set([claim.itemId, pairedOppositeItem?.id].filter(Boolean) as string[])
-    );
-    for (const affId of affectedItemIds) {
-      const claimSnap = await getDocs(
-        query(collection(db, 'claims'), where('itemId', '==', affId))
-      );
-      for (const cd of claimSnap.docs) {
-        const cData = cd.data() as ClaimRecord;
-        if (
-          cData.id !== claim.id &&
-          (cData.status === 'pending_review' || cData.status === 'approved_handover')
-        ) {
-          batch.set(
-            doc(db, 'claims', cData.id),
-            stripUndefined({
-              ...cData,
-              status: 'rejected',
-              reviewedBy: '系统管理员',
-              reviewNote: '该物品已完成当面核验归还，其余申请自动关闭。',
-              updatedAt: now,
-            })
-          );
-        }
-      }
-    }
-
-    await batch.commit();
-
-    await recordAuditLog(
-      actor,
-      'HANDOVER_COMPLETE',
-      claim.id,
-      `凭 6 位交接码完成物品 [${claim.itemTitle || claim.itemId}] 当面归还核销${pairedOppositeItem ? `，同步完结关联配对帖 [${pairedOppositeItem.title}]` : ''}${realRewardAmount > 0 ? `，悬赏金 ¥${realRewardAmount} 已双边闭环结算` : ''}。`
-    );
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('余额')) {
-      throw error;
-    }
-    handleFirestoreError(error, OperationType.UPDATE, `claims/${claim.id}`);
+  const authHeaders = await getCampusAuthHeaders();
+  const resp = await fetch(`${API_BASE}/api/claims/verify-handover`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    credentials: 'include',
+    body: JSON.stringify({
+      claimId: claim.id,
+      inputCode: cleanCode,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `交接核验失败（状态码 ${resp.status}）`);
   }
 }
 

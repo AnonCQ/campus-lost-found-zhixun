@@ -66,6 +66,7 @@ import {
 } from '../services/firestoreService';
 import { ResilientItemImage } from './QrCodeSvg';
 import { ClaimsAndMessagesView } from './ClaimsAndMessagesView';
+import { AvatarCropModal } from './AvatarCropModal';
 import {
   cleanDisplayName,
   getCounterpartyUidForMessage,
@@ -262,6 +263,7 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
     resolveValidAvatarUrl(currentUser.avatarUrl, currentUser.uid)
   );
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [pendingAvatarCropFile, setPendingAvatarCropFile] = useState<File | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSavedToast, setProfileSavedToast] = useState<string | null>(null);
   const [profileErrorMsg, setProfileErrorMsg] = useState<string | null>(null);
@@ -316,19 +318,34 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
     setSubPage('edit_profile');
   };
 
-  const handleAvatarFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAvatarFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setProfileErrorMsg(null);
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+      setProfileErrorMsg('仅支持上传 JPG、PNG 或 WebP 格式的头像图片');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setProfileErrorMsg('头像图片大小不能超过 10MB');
+      return;
+    }
+    setPendingAvatarCropFile(file);
+  };
+
+  const handleConfirmAvatarCrop = async (croppedFile: File) => {
+    setPendingAvatarCropFile(null);
     setProfileErrorMsg(null);
     setUploadingAvatar(true);
     try {
-      const result = await processAndUploadAvatarImage(currentUser.uid, file);
+      const result = await processAndUploadAvatarImage(currentUser.uid, croppedFile);
       setEditAvatarUrl(result.avatarUrl);
     } catch (err) {
       setProfileErrorMsg(err instanceof Error ? err.message : '头像处理失败，请更换图片重试');
     } finally {
       setUploadingAvatar(false);
-      e.target.value = '';
     }
   };
 
@@ -1709,6 +1726,13 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
             </div>
           </div>
         )}
+        {pendingAvatarCropFile && (
+          <AvatarCropModal
+            file={pendingAvatarCropFile}
+            onCancel={() => setPendingAvatarCropFile(null)}
+            onConfirm={handleConfirmAvatarCrop}
+          />
+        )}
       </div>
     );
   }
@@ -2383,9 +2407,6 @@ export const ProfileCenterView: React.FC<ProfileCenterViewProps> = ({
               }}
               className="w-full h-full object-cover"
             />
-            <div className="absolute bottom-0 inset-x-0 bg-[#FFE14D]/95 py-0.5 text-[9px] font-bold text-slate-900 text-center tracking-tight">
-              个人主页
-            </div>
           </div>
 
           <div className="min-w-0 flex-1 space-y-1.5">

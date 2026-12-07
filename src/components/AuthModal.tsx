@@ -1,27 +1,25 @@
 /**
- * Two-Stage Campus Login & Account Switcher UI (Zero One-Click Bypass)
+ * Two-Stage Campus Login UI (Zero One-Click Bypass, Single Last-Account Memory)
  *
- * Stage 1 (`account_picker`):
- *   - Choose a campus account (or tap "使用其他账号") and proceed to Stage 2 password verification.
- *   - NEVER triggers direct login; only prefills the account identifier.
+ * Stage 1 (`account_picker` — shown ONLY when a previous verified login exists on this device):
+ *   - Displays ONLY the single last logged-in account (never lists all users).
+ *   - Tapping "重新登录" prefills ONLY that account's identifier and requires password or OTP verification.
+ *   - Supports clearing the remembered account or switching to "使用其他账号" / "注册新账号".
  *
- * Stage 2 (`verify_login`):
+ * Stage 2 (`verify_login` — default landing screen when no prior login is stored):
  *   - Password Login (`method === 'password'`): supports account ID, bound phone, or bound email.
- *     - Bottom-left action: "验证码登录" -> navigates to Verification Code Login page.
- *     - Bottom-right action: "登录遇到问题" -> opens Help Modal ("忘记账号 / 密码" & "其他帮助").
  *   - Verification Code Login (`method === 'code'`): selectable channel ("手机验证码" | "邮箱验证码").
- *     - Bottom-left action: "密码登录" -> returns to Password Login page.
- *     - Bottom-right action: "登录遇到问题" -> opens Help Modal.
  *   - Bottom "其他方式登录" row: QQ, 微信, 谷歌 (real Firebase Google Popup), 人脸.
+ *
+ * Stage 3 (`register`):
+ *   - Campus student registration form backed by POST /api/auth/register.
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
-  ChevronDown,
   ChevronRight,
   X,
-  Check,
   Eye,
   EyeOff,
   Smartphone,
@@ -30,16 +28,16 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  History,
   KeyRound,
   HelpCircle,
+  UserPlus,
 } from 'lucide-react';
 import {
   resolveCanonicalAuthProfile,
   UserProfile,
 } from '../types/models';
 import { SEED_USERS } from '../data/seedData';
-import { signInWithGooglePopup } from '../lib/firebase';
+import { setCampusSessionToken, signInWithGooglePopup } from '../lib/firebase';
 import { upsertUserProfile } from '../services/firestoreService';
 import { resolveValidAvatarUrl } from './PublicUserProfileModal';
 
@@ -51,45 +49,96 @@ interface AuthModalProps {
   onSelectUser: (user: UserProfile) => void;
 }
 
-type LoginStage = 'account_picker' | 'verify_login';
+type LoginStage = 'account_picker' | 'verify_login' | 'register';
 type VerifyMethod = 'password' | 'code';
 type CodeChannel = 'phone' | 'email';
 type HelpModalView = 'menu' | 'forgot' | 'other';
 
-const LOGIN_HISTORY_STORAGE_KEY = 'zhixun_login_history_uids_v1';
+interface LastLoginAccount {
+  uid: string;
+  displayName: string;
+  studentId?: string;
+  phone?: string;
+  email?: string;
+  department?: string;
+  className?: string;
+  avatarUrl?: string;
+  role?: 'admin' | 'student';
+}
 
-function maskPhoneNumber(phone?: string): string {
-  const raw = (phone || '15033582366').trim();
+const LEGACY_LOGIN_HISTORY_STORAGE_KEY = 'zhixun_login_history_uids_v1';
+const LAST_LOGIN_ACCOUNT_STORAGE_KEY = 'zhixun_last_login_account_v1';
+
+function maskPhoneNumber(phone?: string, fallback?: string): string {
+  const raw = (phone || '').trim();
+  if (!raw) {
+    return (fallback || '未绑定手机').trim();
+  }
   if (raw.length === 11) {
     return `${raw.slice(0, 3)}****${raw.slice(7)}`;
   }
   return raw;
 }
 
-function readLoginHistoryUids(): string[] {
+function readLastLoginAccount(): LastLoginAccount | null {
   try {
-    const raw = window.localStorage.getItem(LOGIN_HISTORY_STORAGE_KEY);
-    if (!raw) return [];
+    const raw = window.localStorage.getItem(LAST_LOGIN_ACCOUNT_STORAGE_KEY);
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      .slice(0, 5);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.uid !== 'string' ||
+      !parsed.uid.trim() ||
+      typeof parsed.displayName !== 'string' ||
+      !parsed.displayName.trim()
+    ) {
+      return null;
+    }
+    return {
+      uid: parsed.uid.trim(),
+      displayName: parsed.displayName.trim(),
+      studentId: typeof parsed.studentId === 'string' ? parsed.studentId.trim() : undefined,
+      phone: typeof parsed.phone === 'string' ? parsed.phone.trim() : undefined,
+      email: typeof parsed.email === 'string' ? parsed.email.trim() : undefined,
+      department: typeof parsed.department === 'string' ? parsed.department.trim() : undefined,
+      className: typeof parsed.className === 'string' ? parsed.className.trim() : undefined,
+      avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl.trim() : undefined,
+      role: parsed.role === 'admin' ? 'admin' : 'student',
+    };
   } catch {
-    return [];
+    return null;
   }
 }
 
-function persistLoginHistoryUid(uid: string): string[] {
-  const cleanUid = uid.trim();
-  if (!cleanUid) return readLoginHistoryUids();
-  const next = [cleanUid, ...readLoginHistoryUids().filter((id) => id !== cleanUid)].slice(0, 5);
+function persistLastLoginAccount(user: UserProfile): LastLoginAccount {
+  const snapshot: LastLoginAccount = {
+    uid: user.uid,
+    displayName: user.displayName,
+    studentId: user.studentId,
+    phone: user.phone,
+    email: user.email,
+    department: user.department,
+    className: user.className,
+    avatarUrl: user.avatarUrl,
+    role: user.role,
+  };
   try {
-    window.localStorage.setItem(LOGIN_HISTORY_STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(LAST_LOGIN_ACCOUNT_STORAGE_KEY, JSON.stringify(snapshot));
+    window.localStorage.removeItem(LEGACY_LOGIN_HISTORY_STORAGE_KEY);
   } catch {
     // Ignore storage quota errors
   }
-  return next;
+  return snapshot;
+}
+
+function clearLastLoginAccount(): void {
+  try {
+    window.localStorage.removeItem(LAST_LOGIN_ACCOUNT_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_LOGIN_HISTORY_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -99,38 +148,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   users,
   onSelectUser,
 }) => {
-  const [stage, setStage] = useState<LoginStage>('account_picker');
+  // Only remember the single last logged-in account (non-sensitive display info only; NEVER auto-logs in)
+  const [lastLoginAccount, setLastLoginAccount] = useState<LastLoginAccount | null>(() =>
+    readLastLoginAccount()
+  );
+
+  const [stage, setStage] = useState<LoginStage>(() =>
+    readLastLoginAccount() ? 'account_picker' : 'verify_login'
+  );
   const [method, setMethod] = useState<VerifyMethod>('password');
   const [codeChannel, setCodeChannel] = useState<CodeChannel>('phone');
-
-  // Selected user in Stage 1 picker (identifier only — never triggers direct login)
-  const [selectedUid, setSelectedUid] = useState<string>(
-    currentUser?.uid || SEED_USERS[1].uid
-  );
-  const [isUserDropdownOpen, setIsUserDropdownOpen] = useState(false);
-
-  // Locally remembered non-sensitive UIDs of accounts that have previously completed real login
-  const [historyUids, setHistoryUids] = useState<string[]>(() => readLoginHistoryUids());
 
   // Terms agreement checkbox
   const [agreedTerms, setAgreedTerms] = useState<boolean>(true);
   const [termsHint, setTermsHint] = useState<boolean>(false);
 
-  // Stage 2 form fields — password & OTP are NEVER prefilled
-  const [accountInput, setAccountInput] = useState<string>(
-    currentUser?.studentId || SEED_USERS[1].studentId || '2024900330'
-  );
+  // Stage 2 form fields — password & OTP are NEVER prefilled; identifier starts empty unless re-logging last account
+  const [accountInput, setAccountInput] = useState<string>('');
   const [passwordInput, setPasswordInput] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [submittingPassword, setSubmittingPassword] = useState<boolean>(false);
 
   // Verification code form fields (Phone SMS + Bound Email)
-  const [phoneInput, setPhoneInput] = useState<string>(
-    currentUser?.phone || SEED_USERS[1].phone || '15033582366'
-  );
-  const [emailInput, setEmailInput] = useState<string>(
-    currentUser?.email || SEED_USERS[1].email || 'shx20200120@gmail.com'
-  );
+  const [phoneInput, setPhoneInput] = useState<string>('');
+  const [emailInput, setEmailInput] = useState<string>('');
   const [codeInput, setCodeInput] = useState<string>('');
   const [sendingCode, setSendingCode] = useState<boolean>(false);
   const [verifyingCodeLogin, setVerifyingCodeLogin] = useState<boolean>(false);
@@ -139,6 +180,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [codeSuccessNotice, setCodeSuccessNotice] = useState<string | null>(null);
   const [smsConfigured, setSmsConfigured] = useState<boolean | null>(null);
   const [emailSmtpConfigured, setEmailSmtpConfigured] = useState<boolean | null>(null);
+
+  // Registration form fields
+  const [regDisplayName, setRegDisplayName] = useState<string>('');
+  const [regStudentId, setRegStudentId] = useState<string>('');
+  const [regEmail, setRegEmail] = useState<string>('');
+  const [regPhone, setRegPhone] = useState<string>('');
+  const [regDepartment, setRegDepartment] = useState<string>('');
+  const [regPassword, setRegPassword] = useState<string>('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState<string>('');
+  const [showRegPassword, setShowRegPassword] = useState<boolean>(false);
+  const [showRegConfirmPassword, setShowRegConfirmPassword] = useState<boolean>(false);
+  const [submittingRegister, setSubmittingRegister] = useState<boolean>(false);
 
   const [loadingGoogle, setLoadingGoogle] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -152,36 +205,56 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     [users]
   );
 
-  const orderedUsers = useMemo(() => {
-    const presetUsers = SEED_USERS.map((seedU) => {
-      const liveU = liveUsersByUid.get(seedU.uid);
-      return liveU ? { ...seedU, ...liveU } : seedU;
-    });
-    return [
-      ...presetUsers.filter((u) => u.role === 'student'),
-      ...presetUsers.filter((u) => u.role === 'admin'),
-    ];
-  }, [liveUsersByUid]);
+  // Refresh the single last-logged-in account's latest avatar/name if present in live users (never exposes other accounts)
+  const resolvedLastAccount = useMemo<LastLoginAccount | null>(() => {
+    if (!lastLoginAccount) return null;
+    const liveU = liveUsersByUid.get(lastLoginAccount.uid);
+    if (!liveU) return lastLoginAccount;
+    return {
+      uid: liveU.uid,
+      displayName: liveU.displayName || lastLoginAccount.displayName,
+      studentId: liveU.studentId || lastLoginAccount.studentId,
+      phone: liveU.phone || lastLoginAccount.phone,
+      email: liveU.email || lastLoginAccount.email,
+      department: liveU.department || lastLoginAccount.department,
+      className: liveU.className || lastLoginAccount.className,
+      avatarUrl: liveU.avatarUrl || lastLoginAccount.avatarUrl,
+      role: liveU.role || lastLoginAccount.role,
+    };
+  }, [lastLoginAccount, liveUsersByUid]);
 
-  const historyUsers = useMemo(() => {
-    return historyUids
-      .map((uid) => orderedUsers.find((u) => u.uid === uid) || liveUsersByUid.get(uid))
-      .filter((u): u is UserProfile => Boolean(u));
-  }, [historyUids, orderedUsers, liveUsersByUid]);
-
-  const selectedSeedUser =
-    orderedUsers.find((u) => u.uid === selectedUid) || orderedUsers[0];
+  // Keep lastLoginAccount updated whenever a verified currentUser signs in
+  useEffect(() => {
+    if (currentUser?.uid) {
+      setLastLoginAccount(persistLastLoginAccount(currentUser));
+    }
+  }, [currentUser]);
 
   useEffect(() => {
     if (isOpen) {
-      setStage('account_picker');
+      const saved = readLastLoginAccount();
+      setLastLoginAccount(saved);
+      setStage(saved ? 'account_picker' : 'verify_login');
       setMethod('password');
-      setIsUserDropdownOpen(false);
-      setHistoryUids(readLoginHistoryUids());
+      if (!saved) {
+        setAccountInput('');
+        setPhoneInput('');
+        setEmailInput('');
+      }
       setPasswordInput('');
       setCodeInput('');
+      setRegDisplayName('');
+      setRegStudentId('');
+      setRegEmail('');
+      setRegPhone('');
+      setRegDepartment('');
+      setRegPassword('');
+      setRegConfirmPassword('');
+      setShowRegPassword(false);
+      setShowRegConfirmPassword(false);
       setAuthError(null);
       setCodeSuccessNotice(null);
+      setTermsHint(false);
       setIsHelpModalOpen(false);
       setHelpView('menu');
     }
@@ -228,21 +301,33 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   }, [isOpen, stage, method, codeChannel]);
 
   // Fills ONLY account identifiers (studentId / phone / email) — NEVER password, NEVER logs in
-  const syncIdentifierWithUser = (u: UserProfile) => {
-    setSelectedUid(u.uid);
-    setAccountInput(u.studentId || u.phone || u.email || u.displayName);
-    setPhoneInput(u.phone || '');
-    setEmailInput(u.email || '');
+  const syncIdentifierWithAccount = (acc: LastLoginAccount) => {
+    setAccountInput(acc.studentId || acc.phone || acc.email || acc.displayName);
+    setPhoneInput(acc.phone || '');
+    setEmailInput(acc.email || '');
     setPasswordInput('');
     setCodeInput('');
     setAuthError(null);
     setCodeSuccessNotice(null);
   };
 
-  // Proceeds from Stage 1 account selection into Stage 2 password verification screen
-  const proceedToPasswordScreenForUser = (u: UserProfile) => {
-    syncIdentifierWithUser(u);
-    setIsUserDropdownOpen(false);
+  // Proceeds from Stage 1 last-account card into Stage 2 password verification screen
+  const proceedToPasswordScreenForAccount = (acc: LastLoginAccount) => {
+    syncIdentifierWithAccount(acc);
+    setMethod('password');
+    setStage('verify_login');
+  };
+
+  const handleForgetLastAccount = () => {
+    clearLastLoginAccount();
+    setLastLoginAccount(null);
+    setAccountInput('');
+    setPhoneInput('');
+    setEmailInput('');
+    setPasswordInput('');
+    setCodeInput('');
+    setAuthError(null);
+    setCodeSuccessNotice(null);
     setMethod('password');
     setStage('verify_login');
   };
@@ -250,6 +335,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const openHelpModal = () => {
     setHelpView('menu');
     setIsHelpModalOpen(true);
+  };
+
+  const openRegisterStage = () => {
+    setAuthError(null);
+    setCodeSuccessNotice(null);
+    setTermsHint(false);
+    setStage('register');
   };
 
   if (!isOpen) return null;
@@ -272,7 +364,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         // Ignore transient error during account switch
       }
     }
-    setHistoryUids(persistLoginHistoryUid(nextProfile.uid));
+    setLastLoginAccount(persistLastLoginAccount(nextProfile));
     setPasswordInput('');
     setCodeInput('');
     onSelectUser(nextProfile);
@@ -375,6 +467,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         const resp = await fetch('/api/auth/password-login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({
             account: trimmedAccount,
             password: passwordInput,
@@ -384,6 +477,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         if (!resp.ok || !data.ok || !data.user) {
           setAuthError(data.error || '账号或密码不正确');
           return;
+        }
+        if (typeof data.sessionToken === 'string') {
+          setCampusSessionToken(data.sessionToken);
         }
         await completeVerifiedLogin(data.user as UserProfile, false);
       } catch {
@@ -412,12 +508,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         const resp = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify(payload),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || !data.ok || !data.user) {
           setAuthError(data.error || '验证码不正确或已过期');
           return;
+        }
+        if (typeof data.sessionToken === 'string') {
+          setCampusSessionToken(data.sessionToken);
         }
         await completeVerifiedLogin(data.user as UserProfile, false);
       } catch {
@@ -428,6 +528,79 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+
+    if (!agreedTerms) {
+      setTermsHint(true);
+      return;
+    }
+
+    const displayName = regDisplayName.trim();
+    const studentId = regStudentId.trim();
+    const email = regEmail.trim().toLowerCase();
+    const phone = regPhone.replace(/\D/g, '').trim();
+    const department = regDepartment.trim();
+
+    if (!displayName || displayName.length > 30) {
+      setAuthError('请输入 1～30 个字的姓名或昵称');
+      return;
+    }
+    if (!/^[a-zA-Z0-9_-]{4,24}$/.test(studentId)) {
+      setAuthError('学号需为 4～24 位字母、数字、下划线或连字符');
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setAuthError('请输入有效的邮箱地址');
+      return;
+    }
+    if (phone && !/^1[3-9]\d{9}$/.test(phone)) {
+      setAuthError('手机号需为 11 位有效号码（或留空选填）');
+      return;
+    }
+    if (regPassword.length < 6 || regPassword.length > 64) {
+      setAuthError('登录密码长度需为 6～64 位');
+      return;
+    }
+    if (regPassword !== regConfirmPassword) {
+      setAuthError('两次输入的密码不一致，请重新确认');
+      return;
+    }
+
+    setSubmittingRegister(true);
+    try {
+      const resp = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          displayName,
+          studentId,
+          email,
+          phone: phone || undefined,
+          department: department || undefined,
+          password: regPassword,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok || !data.user) {
+        setAuthError(data.error || '注册失败，请检查输入信息后重试');
+        return;
+      }
+      if (typeof data.sessionToken === 'string') {
+        setCampusSessionToken(data.sessionToken);
+      }
+      setRegPassword('');
+      setRegConfirmPassword('');
+      await completeVerifiedLogin(data.user as UserProfile, false);
+    } catch {
+      setAuthError('网络连接异常，请稍后重试');
+    } finally {
+      setSubmittingRegister(false);
+    }
+  };
+
   const handleGoogleLogin = async () => {
     setLoadingGoogle(true);
     setAuthError(null);
@@ -435,11 +608,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const cred = await signInWithGooglePopup();
       const fbUser = cred.user;
+      try {
+        const idToken = await fbUser.getIdToken();
+        if (idToken) {
+          const sessResp = await fetch('/api/auth/session', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            credentials: 'include',
+          });
+          const sessData = await sessResp.json().catch(() => ({}));
+          if (sessResp.ok && typeof sessData.sessionToken === 'string') {
+            setCampusSessionToken(sessData.sessionToken);
+          }
+        }
+      } catch {
+        // Proceed with Firebase ID token header fallback if session exchange fails
+      }
       const profile = resolveCanonicalAuthProfile(fbUser, users || [], SEED_USERS);
       if (!liveUsersByUid.has(profile.uid)) {
         await upsertUserProfile(profile);
       }
-      setHistoryUids(persistLoginHistoryUid(profile.uid));
+      setLastLoginAccount(persistLastLoginAccount(profile));
       onSelectUser(profile);
       onClose();
     } catch (err) {
@@ -604,9 +796,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   // ============================================================================
-  // STAGE 1: 选择校园账号（选择后进入账密登录页，不直接登录）
+  // STAGE 1: 上次登录账号欢迎页（仅展示上次登录过的单个账号，仍需密码/验证码重新验证）
   // ============================================================================
-  if (stage === 'account_picker') {
+  if (stage === 'account_picker' && resolvedLastAccount) {
     return (
       <>
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/55 backdrop-blur-[2px] p-0">
@@ -658,112 +850,80 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
 
-            {/* Body Content — scrollable bottom sheet body so account list never clips */}
+            {/* Body Content — displays ONLY the single last logged-in account */}
             <div className="flex-1 overflow-y-auto px-6 pb-8 pt-2 space-y-4">
-              {/* Account Selector Box */}
               <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setIsUserDropdownOpen((v) => !v)}
-                  aria-expanded={isUserDropdownOpen}
-                  className="w-full px-4 py-3.5 rounded-2xl bg-[#F7F8FA] dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 hover:border-slate-300 flex items-center justify-between transition-all cursor-pointer"
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    上次登录账号
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleForgetLastAccount}
+                    data-testid="forget-last-account-btn"
+                    className="text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                  >
+                    移除记录
+                  </button>
+                </div>
+
+                <div
+                  data-testid="last-login-account-card"
+                  className="w-full px-4 py-3.5 rounded-2xl bg-[#F7F8FA] dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 flex items-center gap-3"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <img
-                      src={resolveValidAvatarUrl(selectedSeedUser.avatarUrl, selectedSeedUser.uid)}
-                      alt={selectedSeedUser.displayName}
-                      className="w-9 h-9 rounded-full object-cover border border-slate-200 bg-amber-50 shrink-0"
-                    />
-                    <div className="text-left min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[17px] font-black font-mono text-slate-950 dark:text-white tracking-tight">
-                          {maskPhoneNumber(selectedSeedUser.phone)}
+                  <img
+                    src={resolveValidAvatarUrl(resolvedLastAccount.avatarUrl, resolvedLastAccount.uid)}
+                    alt={resolvedLastAccount.displayName}
+                    className="w-10 h-10 rounded-full object-cover border border-slate-200 bg-amber-50 shrink-0"
+                  />
+                  <div className="text-left min-w-0 flex-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[16px] font-black font-mono text-slate-950 dark:text-white tracking-tight truncate">
+                        {maskPhoneNumber(
+                          resolvedLastAccount.phone,
+                          resolvedLastAccount.studentId || resolvedLastAccount.email
+                        )}
+                      </span>
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-white shrink-0">
+                        {resolvedLastAccount.displayName}
+                      </span>
+                      {resolvedLastAccount.role === 'admin' && (
+                        <span className="text-[11px] font-bold text-[#0066CC] shrink-0">
+                          · 管理员
                         </span>
-                        <span className="text-xs font-extrabold text-slate-900 dark:text-white">
-                          {selectedSeedUser.displayName}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {selectedSeedUser.department} · {selectedSeedUser.className || '教职工'}
-                      </div>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {[resolvedLastAccount.department, resolvedLastAccount.className]
+                        .filter(Boolean)
+                        .join(' · ') || '需验证密码或验证码后重新登录'}
                     </div>
                   </div>
-
-                  <div className="flex items-center gap-1 text-xs font-bold text-slate-500 shrink-0 ml-2">
-                    <span>{isUserDropdownOpen ? '收起' : '切换'}</span>
-                    <ChevronDown
-                      className={`w-4 h-4 transition-transform duration-200 ${
-                        isUserDropdownOpen ? 'rotate-180 text-[#FF6B2C]' : ''
-                      }`}
-                    />
-                  </div>
-                </button>
-
-                {/* In-flow Expandable Account List — expands sheet upward from bottom so every account is fully visible */}
-                {isUserDropdownOpen && (
-                  <div
-                    data-testid="account-picker-list"
-                    className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-2 space-y-1 max-h-[45dvh] overflow-y-auto"
-                  >
-                    {orderedUsers.map((u) => {
-                      const isSelected = u.uid === selectedSeedUser.uid;
-                      return (
-                        <button
-                          key={u.uid}
-                          type="button"
-                          onClick={() => proceedToPasswordScreenForUser(u)}
-                          className={`w-full min-h-[48px] px-3 py-2.5 rounded-xl flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer ${
-                            isSelected
-                              ? 'bg-amber-50 dark:bg-slate-700/80 text-slate-950 dark:text-white'
-                              : 'hover:bg-slate-50 dark:hover:bg-slate-700/40 text-slate-700 dark:text-slate-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <img
-                              src={resolveValidAvatarUrl(u.avatarUrl, u.uid)}
-                              alt={u.displayName}
-                              className="w-8 h-8 rounded-full object-cover border border-slate-200 bg-amber-50 shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-xs font-black text-slate-900 dark:text-white">
-                                  {u.displayName}
-                                </span>
-                                <span className="text-xs font-mono font-bold text-slate-600 dark:text-slate-300">
-                                  {maskPhoneNumber(u.phone)}
-                                </span>
-                                {u.role === 'admin' && (
-                                  <span className="text-[10px] font-bold text-[#0066CC]">
-                                    · 管理员
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                                {u.department} · {u.className || '失物招领中心'}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1 text-[#FF6B2C] shrink-0">
-                            {isSelected && <Check className="w-3.5 h-3.5" />}
-                            <ChevronRight className="w-4 h-4 text-slate-400" />
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                </div>
               </div>
 
-              {/* Primary Button -> Opens Stage 2 Password Login (NEVER Direct Login) */}
-              <button
-                type="button"
-                onClick={() => proceedToPasswordScreenForUser(selectedSeedUser)}
-                data-testid="proceed-to-password-login-btn"
-                className="w-full py-3.5 rounded-2xl bg-[#0B2149] hover:bg-[#081836] active:scale-[0.99] text-white text-[15px] font-bold tracking-wide shadow-sm transition-all cursor-pointer flex items-center justify-center gap-1.5"
-              >
-                <span>继续登录</span>
-                <ChevronRight className="w-4 h-4" />
-              </button>
+              {/* Primary Button -> Opens Stage 2 Password Login for this account (NEVER Direct Login) */}
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => proceedToPasswordScreenForAccount(resolvedLastAccount)}
+                  data-testid="proceed-to-password-login-btn"
+                  className="w-full py-3.5 rounded-2xl bg-[#0B2149] hover:bg-[#081836] active:scale-[0.99] text-white text-[15px] font-bold tracking-wide shadow-sm transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <span>重新登录</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={openRegisterStage}
+                  data-testid="open-register-from-picker-btn"
+                  className="w-full py-3 rounded-2xl bg-[#FFF8F3] hover:bg-[#FFF0E5] dark:bg-slate-800 dark:hover:bg-slate-700/80 border border-[#FFD8BE] dark:border-slate-700 text-[#D9531E] dark:text-amber-300 text-[14px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>注册新账号</span>
+                </button>
+              </div>
 
               {/* Bottom Links Row */}
               <div className="flex items-center justify-between pt-1 text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -771,6 +931,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => {
                     setAccountInput('');
+                    setPhoneInput('');
+                    setEmailInput('');
                     setPasswordInput('');
                     setCodeInput('');
                     setAuthError(null);
@@ -791,6 +953,306 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   登录遇到问题
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+        {renderHelpModal()}
+      </>
+    );
+  }
+
+  // ============================================================================
+  // STAGE 3: 注册新账号 (`stage === 'register'`)
+  // ============================================================================
+  if (stage === 'register') {
+    const isRegFormFilled = Boolean(
+      regDisplayName.trim() &&
+        regStudentId.trim() &&
+        regEmail.trim() &&
+        regPassword.length >= 6 &&
+        regConfirmPassword.length >= 6
+    );
+    const canSubmitReg = agreedTerms && isRegFormFilled && !submittingRegister;
+
+    return (
+      <>
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/55 backdrop-blur-[2px] p-0">
+          <div className="w-full max-w-[440px] max-h-[92dvh] bg-white dark:bg-slate-900 rounded-t-[32px] shadow-2xl border-t border-x border-slate-100 dark:border-slate-800 flex flex-col relative overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-200">
+            {/* Top Warm Soft-Peach Ambient Glow */}
+            <div className="shrink-0 relative pt-3 pb-5 px-6 bg-gradient-to-b from-[#FFF3EA] via-[#FFF9F5] to-white dark:from-slate-800 dark:via-slate-900 dark:to-slate-900 overflow-hidden">
+              <div className="w-10 h-1 bg-slate-300/80 dark:bg-slate-600 rounded-full mx-auto mb-2.5" aria-hidden="true" />
+              <div
+                aria-hidden="true"
+                className="absolute -top-10 -right-10 w-52 h-52 rounded-full bg-[#FFE4D0]/65 blur-xl pointer-events-none"
+              />
+              <div
+                aria-hidden="true"
+                className="absolute top-6 right-16 w-28 h-28 rounded-full bg-[#FFEAD9]/70 blur-lg pointer-events-none"
+              />
+
+              {/* Top Navigation Row */}
+              <div className="relative z-10 flex items-center justify-between h-10 mb-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setTermsHint(false);
+                    setStage(resolvedLastAccount ? 'account_picker' : 'verify_login');
+                  }}
+                  aria-label="返回登录"
+                  className="w-10 h-10 -ml-2 rounded-full flex items-center justify-center text-slate-900 dark:text-white hover:bg-black/5 cursor-pointer"
+                >
+                  <ChevronLeft className="w-6 h-6 stroke-[2.2]" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="关闭注册界面"
+                  className="w-10 h-10 -mr-2 rounded-full flex items-center justify-center text-slate-500 hover:text-slate-800 dark:text-slate-400 hover:bg-black/5 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="relative z-10 pt-0.5">
+                <h1 className="text-[26px] font-black text-slate-950 dark:text-white tracking-tight">
+                  注册校园账号
+                </h1>
+              </div>
+            </div>
+
+            {/* Scrollable Registration Form */}
+            <div className="flex-1 overflow-y-auto bg-white dark:bg-slate-900 rounded-t-[28px] -mt-3 px-6 pt-4 pb-7 z-10">
+              <form onSubmit={handleRegisterSubmit} className="space-y-4">
+                <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-[0_4px_24px_rgba(15,23,42,0.06)] border border-slate-100 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-700 overflow-hidden">
+                  {/* 姓名 */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      姓名<span className="text-[#FF5000] ml-0.5">*</span>
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={30}
+                      value={regDisplayName}
+                      onChange={(e) => {
+                        setRegDisplayName(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="请输入姓名或昵称"
+                      autoComplete="name"
+                      data-testid="register-name-input"
+                      className="flex-1 text-[14px] text-slate-900 dark:text-white placeholder:text-slate-300 bg-transparent focus:outline-none min-w-0"
+                    />
+                  </div>
+
+                  {/* 学号 */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      学号<span className="text-[#FF5000] ml-0.5">*</span>
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={24}
+                      value={regStudentId}
+                      onChange={(e) => {
+                        setRegStudentId(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''));
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="如 2024900350"
+                      autoComplete="username"
+                      data-testid="register-student-id-input"
+                      className="flex-1 text-[14px] font-mono text-slate-900 dark:text-white placeholder:text-slate-300 placeholder:font-sans bg-transparent focus:outline-none min-w-0"
+                    />
+                  </div>
+
+                  {/* 邮箱 */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      邮箱<span className="text-[#FF5000] ml-0.5">*</span>
+                    </span>
+                    <input
+                      type="email"
+                      maxLength={128}
+                      value={regEmail}
+                      onChange={(e) => {
+                        setRegEmail(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="用于登录和接收通知"
+                      autoComplete="email"
+                      data-testid="register-email-input"
+                      className="flex-1 text-[14px] text-slate-900 dark:text-white placeholder:text-slate-300 bg-transparent focus:outline-none min-w-0"
+                    />
+                  </div>
+
+                  {/* 手机号（选填） */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      手机号
+                    </span>
+                    <input
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={11}
+                      value={regPhone}
+                      onChange={(e) => {
+                        setRegPhone(e.target.value.replace(/\D/g, '').slice(0, 11));
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="选填，11 位手机号"
+                      autoComplete="tel"
+                      data-testid="register-phone-input"
+                      className="flex-1 text-[14px] font-mono text-slate-900 dark:text-white placeholder:text-slate-300 placeholder:font-sans bg-transparent focus:outline-none min-w-0"
+                    />
+                  </div>
+
+                  {/* 院系（选填） */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      院系
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={regDepartment}
+                      onChange={(e) => {
+                        setRegDepartment(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="选填，如 计算机科学与技术学院"
+                      data-testid="register-department-input"
+                      className="flex-1 text-[14px] text-slate-900 dark:text-white placeholder:text-slate-300 bg-transparent focus:outline-none min-w-0"
+                    />
+                  </div>
+
+                  {/* 密码 */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      密码<span className="text-[#FF5000] ml-0.5">*</span>
+                    </span>
+                    <input
+                      type={showRegPassword ? 'text' : 'password'}
+                      maxLength={64}
+                      value={regPassword}
+                      onChange={(e) => {
+                        setRegPassword(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="请设置 6 位及以上密码"
+                      autoComplete="new-password"
+                      data-testid="register-password-input"
+                      className="flex-1 text-[14px] text-slate-900 dark:text-white placeholder:text-slate-300 bg-transparent focus:outline-none min-w-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRegPassword((v) => !v)}
+                      aria-label={showRegPassword ? '隐藏密码' : '显示密码'}
+                      className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+                    >
+                      {showRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+
+                  {/* 确认密码 */}
+                  <div className="px-4 py-3 flex items-center gap-3">
+                    <span className="text-[14px] font-medium text-slate-700 dark:text-slate-200 w-16 shrink-0 border-r border-slate-200 dark:border-slate-700 pr-2">
+                      确认<span className="text-[#FF5000] ml-0.5">*</span>
+                    </span>
+                    <input
+                      type={showRegConfirmPassword ? 'text' : 'password'}
+                      maxLength={64}
+                      value={regConfirmPassword}
+                      onChange={(e) => {
+                        setRegConfirmPassword(e.target.value);
+                        if (authError) setAuthError(null);
+                      }}
+                      placeholder="请再次输入登录密码"
+                      autoComplete="new-password"
+                      data-testid="register-confirm-password-input"
+                      className="flex-1 text-[14px] text-slate-900 dark:text-white placeholder:text-slate-300 bg-transparent focus:outline-none min-w-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRegConfirmPassword((v) => !v)}
+                      aria-label={showRegConfirmPassword ? '隐藏确认密码' : '显示确认密码'}
+                      className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+                    >
+                      {showRegConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Terms Agreement Checkbox Row */}
+                <label className="flex items-center gap-2 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={agreedTerms}
+                    onChange={(e) => {
+                      setAgreedTerms(e.target.checked);
+                      if (e.target.checked) setTermsHint(false);
+                    }}
+                    className="w-4 h-4 rounded border-slate-300 text-[#FF6B2C] focus:ring-0 cursor-pointer"
+                  />
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    已阅读并同意
+                    <span className="text-[#FF6B2C]">《用户协议》</span>与
+                    <span className="text-[#FF6B2C]">《隐私政策》</span>
+                  </span>
+                </label>
+
+                {termsHint && (
+                  <div className="text-xs text-[#FF5000] font-semibold">
+                    请先勾选同意《用户协议》与《隐私政策》
+                  </div>
+                )}
+
+                {authError && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
+                {/* Submit Register Button */}
+                <button
+                  type="submit"
+                  disabled={submittingRegister}
+                  data-testid="submit-register-btn"
+                  className={`w-full py-3.5 rounded-xl text-[16px] font-bold transition-all flex items-center justify-center gap-2 ${
+                    canSubmitReg
+                      ? 'bg-[#0B2149] hover:bg-[#081836] text-white shadow-sm cursor-pointer'
+                      : 'bg-[#CCCCCC] dark:bg-slate-700 text-white cursor-pointer'
+                  }`}
+                >
+                  {submittingRegister ? (
+                    <>
+                      <Clock className="w-4 h-4 animate-spin" />
+                      <span>注册中...</span>
+                    </>
+                  ) : (
+                    <span>注册并登录</span>
+                  )}
+                </button>
+
+                {/* Switch back to Login */}
+                <div className="flex items-center justify-center pt-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <span>已有账号？</span>
+                  <button
+                    type="button"
+                    data-testid="switch-to-login-from-register-btn"
+                    onClick={() => {
+                      setAuthError(null);
+                      setTermsHint(false);
+                      setMethod('password');
+                      setStage('verify_login');
+                    }}
+                    className="text-[#FF6B2C] hover:text-[#E05318] font-bold ml-1 cursor-pointer transition-colors"
+                  >
+                    立即登录
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         </div>
@@ -833,22 +1295,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             {/* Top Navigation Row */}
             <div className="relative z-10 flex items-center justify-between h-10 mb-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthError(null);
-                  setCodeSuccessNotice(null);
-                  if (method === 'code') {
-                    setMethod('password');
-                  } else {
-                    setStage('account_picker');
-                  }
-                }}
-                aria-label={method === 'code' ? '返回密码登录' : '返回选择账号'}
-                className="w-10 h-10 -ml-2 rounded-full flex items-center justify-center text-slate-900 dark:text-white hover:bg-black/5 cursor-pointer"
-              >
-                <ChevronLeft className="w-6 h-6 stroke-[2.2]" />
-              </button>
+              {method === 'code' || resolvedLastAccount ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setCodeSuccessNotice(null);
+                    if (method === 'code') {
+                      setMethod('password');
+                    } else if (resolvedLastAccount) {
+                      setStage('account_picker');
+                    }
+                  }}
+                  aria-label={method === 'code' ? '返回密码登录' : '返回上次登录账号'}
+                  className="w-10 h-10 -ml-2 rounded-full flex items-center justify-center text-slate-900 dark:text-white hover:bg-black/5 cursor-pointer"
+                >
+                  <ChevronLeft className="w-6 h-6 stroke-[2.2]" />
+                </button>
+              ) : (
+                <div className="w-10 h-10" aria-hidden="true" />
+              )}
 
               <button
                 type="button"
@@ -871,68 +1337,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {/* Main Form Sheet Card */}
           <div className="flex-1 overflow-y-auto bg-white dark:bg-slate-900 rounded-t-[28px] -mt-3 px-6 pt-4 pb-7 flex flex-col justify-between gap-4 z-10">
             <form onSubmit={handleVerifySubmit} className="space-y-4">
-              {/* 历史登录账号 Bar — only shown once at least 1 account has logged in */}
-              {historyUsers.length > 0 && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                      <History className="w-3.5 h-3.5 text-slate-400" />
-                      <span>历史登录账号</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        try {
-                          window.localStorage.removeItem(LOGIN_HISTORY_STORAGE_KEY);
-                        } catch {
-                          // ignore
-                        }
-                        setHistoryUids([]);
-                      }}
-                      className="text-[11px] text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer shrink-0 ml-2"
-                    >
-                      清空
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {historyUsers.map((u) => {
-                      const active =
-                        (method === 'password' &&
-                          (accountInput.trim() === (u.studentId || '') ||
-                            accountInput.trim() === (u.phone || '') ||
-                            accountInput.trim().toLowerCase() === u.email.toLowerCase())) ||
-                        (method === 'code' &&
-                          ((codeChannel === 'phone' && phoneInput.trim() === (u.phone || '')) ||
-                            (codeChannel === 'email' &&
-                              emailInput.trim().toLowerCase() === u.email.toLowerCase())));
-                      return (
-                        <button
-                          key={u.uid}
-                          type="button"
-                          onClick={() => syncIdentifierWithUser(u)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-[#FFE14D] text-slate-950'
-                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
-                          }`}
-                        >
-                          <img
-                            src={resolveValidAvatarUrl(u.avatarUrl, u.uid)}
-                            alt={u.displayName}
-                            className="w-4 h-4 rounded-full object-cover shrink-0"
-                          />
-                          <span>{u.displayName}</span>
-                          <span className="text-[11px] font-mono font-normal opacity-75">
-                            {maskPhoneNumber(u.phone)}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
               {/* PAGE A: 账号密码登录 (账号支持账号 ID、绑定手机号、邮箱；无顶部验证码切换按钮) */}
               {method === 'password' && (
                 <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-[0_4px_24px_rgba(15,23,42,0.06)] border border-slate-100 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-700 overflow-hidden">
@@ -1201,7 +1605,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 )}
               </button>
 
-              {/* Bottom Action Links: Left = 验证码登录 (or 密码登录 on code page), Right = 登录遇到问题 */}
+              {/* Bottom Action Links: Left = 验证码登录 (or 密码登录), Center = 注册新账号, Right = 登录遇到问题 */}
               <div className="flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-400 pt-1">
                 {method === 'password' ? (
                   <button
@@ -1230,6 +1634,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     密码登录
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  data-testid="switch-to-register-btn"
+                  onClick={openRegisterStage}
+                  className="text-[#FF6B2C] hover:text-[#E05318] font-bold cursor-pointer transition-colors"
+                >
+                  注册新账号
+                </button>
 
                 <button
                   type="button"

@@ -28,18 +28,64 @@ export function getDeterministicMatchId(lostId: string, foundId: string): string
   return `match_${cleanLost}_${cleanFound}`;
 }
 
+interface PackedVectorEntry {
+  data: Float32Array;
+  norm: number;
+}
+
+const PACKED_VECTOR_CACHE = new WeakMap<number[], PackedVectorEntry>();
+
+function getPackedVector(vec: number[]): PackedVectorEntry {
+  const cached = PACKED_VECTOR_CACHE.get(vec);
+  if (cached && cached.data.length === vec.length) {
+    return cached;
+  }
+  const len = vec.length;
+  const data = new Float32Array(len);
+  let sumSq = 0;
+  for (let i = 0; i < len; i++) {
+    const v = vec[i];
+    data[i] = v;
+    sumSq += v * v;
+  }
+  const entry: PackedVectorEntry = {
+    data,
+    norm: Math.sqrt(sumSq),
+  };
+  PACKED_VECTOR_CACHE.set(vec, entry);
+  return entry;
+}
+
 export function l2Normalize(vec: number[]): number[] {
   if (!vec || vec.length === 0) return [];
+  const len = vec.length;
   let sumSq = 0;
-  for (let i = 0; i < vec.length; i++) {
-    sumSq += vec[i] * vec[i];
+  for (let i = 0; i < len; i++) {
+    const v = vec[i];
+    sumSq += v * v;
   }
   const norm = Math.sqrt(sumSq);
+  const out = new Array<number>(len);
+  const packed = new Float32Array(len);
   if (norm < 1e-12) {
-    const uniform = 1 / Math.sqrt(vec.length);
-    return vec.map(() => Number(uniform.toFixed(8)));
+    const uniform = Number((1 / Math.sqrt(len)).toFixed(8));
+    for (let i = 0; i < len; i++) {
+      out[i] = uniform;
+      packed[i] = uniform;
+    }
+    PACKED_VECTOR_CACHE.set(out, { data: packed, norm: 1 });
+    return out;
   }
-  return vec.map((v) => Number((v / norm).toFixed(8)));
+  const inv = 1 / norm;
+  let normSqOut = 0;
+  for (let i = 0; i < len; i++) {
+    const val = Math.round(vec[i] * inv * 1e8) / 1e8;
+    out[i] = val;
+    packed[i] = val;
+    normSqOut += val * val;
+  }
+  PACKED_VECTOR_CACHE.set(out, { data: packed, norm: Math.sqrt(normSqOut) || 1 });
+  return out;
 }
 
 export function rawCosineSimilarity(
@@ -47,6 +93,35 @@ export function rawCosineSimilarity(
   vecB: number[] | undefined
 ): number {
   if (!vecA || !vecB || vecA.length === 0 || vecB.length === 0) return 0;
+  if (vecA === vecB) return 1;
+
+  if (vecA.length === vecB.length) {
+    const pA = getPackedVector(vecA);
+    const pB = getPackedVector(vecB);
+    const denom = pA.norm * pB.norm;
+    if (denom < 1e-12) return 0;
+    const a = pA.data;
+    const b = pB.data;
+    const len = a.length;
+    let dot0 = 0;
+    let dot1 = 0;
+    let dot2 = 0;
+    let dot3 = 0;
+    const limit = len - (len % 4);
+    let i = 0;
+    for (; i < limit; i += 4) {
+      dot0 += a[i] * b[i];
+      dot1 += a[i + 1] * b[i + 1];
+      dot2 += a[i + 2] * b[i + 2];
+      dot3 += a[i + 3] * b[i + 3];
+    }
+    let dot = dot0 + dot1 + dot2 + dot3;
+    for (; i < len; i++) {
+      dot += a[i] * b[i];
+    }
+    return Number((dot / denom).toFixed(6));
+  }
+
   const len = Math.min(vecA.length, vecB.length);
   let dot = 0;
   let normA = 0;
@@ -236,6 +311,8 @@ const DISTINCTIVE_FEATURE_TOKENS = [
   '挂绳', '卡套', '钢笔', '笔袋', '按钮开关', '长柄', '折叠',
 ];
 
+const SEMANTIC_TOKENS_CACHE = new WeakMap<object, { sig: string; tokens: string[] }>();
+
 export function extractSemanticTokens(item: {
   title?: string;
   description: string;
@@ -245,7 +322,16 @@ export function extractSemanticTokens(item: {
   brand?: string;
   keywords?: string[];
 }): string[] {
-  const combined = `${item.title || ''} ${item.description || ''} ${item.campusCategory || ''} ${item.color || ''} ${item.brand || ''} ${(item.keywords || []).join(' ')}`.toLowerCase();
+  const kwJoined = (item.keywords || []).join(' ');
+  const combined = `${item.title || ''} ${item.description || ''} ${item.campusCategory || ''} ${item.color || ''} ${item.brand || ''} ${kwJoined}`.toLowerCase();
+
+  if (item && typeof item === 'object') {
+    const cached = SEMANTIC_TOKENS_CACHE.get(item);
+    if (cached && cached.sig === combined) {
+      return cached.tokens;
+    }
+  }
+
   const tokens = new Set<string>();
 
   for (const tok of DISTINCTIVE_FEATURE_TOKENS) {
@@ -274,7 +360,11 @@ export function extractSemanticTokens(item: {
       }
     }
   }
-  return Array.from(tokens);
+  const result = Array.from(tokens);
+  if (item && typeof item === 'object') {
+    SEMANTIC_TOKENS_CACHE.set(item, { sig: combined, tokens: result });
+  }
+  return result;
 }
 
 export interface DetailedMatchEvaluation {

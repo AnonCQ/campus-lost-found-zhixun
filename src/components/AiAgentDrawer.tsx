@@ -48,6 +48,8 @@ interface ChatTurn {
   role: 'user' | 'assistant';
   content: string;
   isError?: boolean;
+  isStreaming?: boolean;
+  statusText?: string;
   ragSources?: RagSource[];
   recommendedItems?: LostFoundItem[];
   publishDraft?: AgentPublishDraft | null;
@@ -108,6 +110,13 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
   const [sending, setSending] = useState(false);
   const [expandedRagIds, setExpandedRagIds] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -117,81 +126,242 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
 
   if (!isOpen) return null;
 
+  const updateAssistantTurn = (
+    aiTurnId: string,
+    updater: (prevTurn: ChatTurn) => ChatTurn
+  ) => {
+    setTurns((prev) =>
+      prev.map((t) => (t.id === aiTurnId ? updater(t) : t))
+    );
+  };
+
   const sendMessage = async (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
     if (!text || sending) return;
 
+    const nowTs = Date.now();
     const userTurn: ChatTurn = {
-      id: `user_${Date.now()}`,
+      id: `user_${nowTs}`,
       role: 'user',
       content: text,
     };
-    const nextHistory = [...turns.filter((t) => t.id !== 'welcome' && !t.isError), userTurn];
-    setTurns((prev) => [...prev, userTurn]);
+    const aiTurnId = `ai_${nowTs}`;
+    const placeholderTurn: ChatTurn = {
+      id: aiTurnId,
+      role: 'assistant',
+      content: '',
+      isStreaming: true,
+      statusText: '正在思考...',
+    };
+
+    const nextHistory = [
+      ...turns.filter((t) => t.id !== 'welcome' && !t.isError && !t.isStreaming && t.content.trim()),
+      userTurn,
+    ];
+    setTurns((prev) => [...prev, userTurn, placeholderTurn]);
     if (!overrideText) setInput('');
     setSending(true);
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const requestBody = JSON.stringify({
+      messages: nextHistory.slice(-10).map((t) => ({
+        role: t.role,
+        content: t.content,
+      })),
+      currentUser: currentUser
+        ? {
+            uid: currentUser.uid,
+            displayName: currentUser.displayName,
+            role: currentUser.role,
+            walletBalance: currentUser.walletBalance,
+          }
+        : {
+            uid: 'guest',
+            displayName: '未登录访客',
+            role: 'student',
+          },
+    });
+
     try {
-      const resp = await fetch('/api/agent/chat', {
+      const resp = await fetch('/api/agent/chat/stream', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: nextHistory.slice(-10).map((t) => ({
-            role: t.role,
-            content: t.content,
-          })),
-          currentUser: currentUser
-            ? {
-                uid: currentUser.uid,
-                displayName: currentUser.displayName,
-                role: currentUser.role,
-                walletBalance: currentUser.walletBalance,
-              }
-            : {
-                uid: 'guest',
-                displayName: '未登录访客',
-                role: 'student',
-              },
-        }),
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        signal: controller.signal,
+        body: requestBody,
       });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        const errText =
-          typeof data?.error === 'string' && data.error.trim()
-            ? data.error.trim()
-            : '小助手暂时忙碌，请稍后再试。';
-        setTurns((prev) => [
-          ...prev,
-          {
-            id: `err_${Date.now()}`,
+
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('text/event-stream') || !resp.body) {
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          const errText =
+            typeof data?.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : '小助手暂时忙碌，请稍后再试。';
+          updateAssistantTurn(aiTurnId, () => ({
+            id: aiTurnId,
             role: 'assistant',
             isError: true,
+            isStreaming: false,
             content: errText,
-          },
-        ]);
+          }));
+          return;
+        }
+        updateAssistantTurn(aiTurnId, () => ({
+          id: aiTurnId,
+          role: 'assistant',
+          isStreaming: false,
+          content: String(data.reply || '已为你整理好相关结果，请查看下方卡片。'),
+          ragSources: Array.isArray(data.ragSources) ? data.ragSources : [],
+          recommendedItems: Array.isArray(data.recommendedItems) ? data.recommendedItems : [],
+          publishDraft: data.publishDraft || null,
+        }));
         return;
       }
 
-      const assistantTurn: ChatTurn = {
-        id: `ai_${Date.now()}`,
-        role: 'assistant',
-        content: String(data.reply || '已为你整理好相关结果，请查看下方卡片。'),
-        ragSources: Array.isArray(data.ragSources) ? data.ragSources : [],
-        recommendedItems: Array.isArray(data.recommendedItems) ? data.recommendedItems : [],
-        publishDraft: data.publishDraft || null,
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+
+      const handleSseFrame = (rawFrame: string) => {
+        const lines = rawFrame.split('\n');
+        let eventType = 'message';
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            eventType = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (dataLines.length === 0) return;
+        let payload: any;
+        try {
+          payload = JSON.parse(dataLines.join('\n'));
+        } catch {
+          return;
+        }
+
+        if (eventType === 'status') {
+          const nextStatus =
+            typeof payload?.text === 'string'
+              ? payload.text
+              : typeof payload?.status === 'string'
+              ? payload.status
+              : '';
+          if (nextStatus) {
+            updateAssistantTurn(aiTurnId, (prevTurn) =>
+              prevTurn.content
+                ? prevTurn
+                : { ...prevTurn, statusText: nextStatus }
+            );
+          }
+        } else if (eventType === 'meta') {
+          updateAssistantTurn(aiTurnId, (prevTurn) => ({
+            ...prevTurn,
+            ragSources: Array.isArray(payload?.ragSources)
+              ? payload.ragSources
+              : prevTurn.ragSources,
+            recommendedItems: Array.isArray(payload?.recommendedItems)
+              ? payload.recommendedItems
+              : prevTurn.recommendedItems,
+            publishDraft:
+              payload?.publishDraft !== undefined
+                ? payload.publishDraft
+                : prevTurn.publishDraft,
+          }));
+        } else if (eventType === 'delta') {
+          const chunkText = typeof payload?.text === 'string' ? payload.text : '';
+          if (chunkText) {
+            updateAssistantTurn(aiTurnId, (prevTurn) => ({
+              ...prevTurn,
+              content: prevTurn.content + chunkText,
+              statusText: undefined,
+            }));
+          }
+        } else if (eventType === 'done') {
+          updateAssistantTurn(aiTurnId, (prevTurn) => ({
+            ...prevTurn,
+            isStreaming: false,
+            statusText: undefined,
+            content:
+              prevTurn.content.trim() ||
+              String(payload?.reply || '已为你整理好相关结果，请查看下方卡片。'),
+            ragSources: Array.isArray(payload?.ragSources)
+              ? payload.ragSources
+              : prevTurn.ragSources || [],
+            recommendedItems: Array.isArray(payload?.recommendedItems)
+              ? payload.recommendedItems
+              : prevTurn.recommendedItems || [],
+            publishDraft:
+              payload?.publishDraft !== undefined
+                ? payload.publishDraft
+                : prevTurn.publishDraft || null,
+          }));
+        } else if (eventType === 'error') {
+          const errText =
+            typeof payload?.error === 'string' && payload.error.trim()
+              ? payload.error.trim()
+              : '小助手暂时忙碌，请稍后再试。';
+          updateAssistantTurn(aiTurnId, () => ({
+            id: aiTurnId,
+            role: 'assistant',
+            isError: true,
+            isStreaming: false,
+            content: errText,
+          }));
+        }
       };
-      setTurns((prev) => [...prev, assistantTurn]);
-    } catch {
-      setTurns((prev) => [
-        ...prev,
-        {
-          id: `err_${Date.now()}`,
-          role: 'assistant',
-          isError: true,
-          content: '网络连接异常，请稍后重试。',
-        },
-      ]);
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        let boundaryIdx = sseBuffer.indexOf('\n\n');
+        while (boundaryIdx !== -1) {
+          const frame = sseBuffer.slice(0, boundaryIdx).trim();
+          sseBuffer = sseBuffer.slice(boundaryIdx + 2);
+          if (frame) handleSseFrame(frame);
+          boundaryIdx = sseBuffer.indexOf('\n\n');
+        }
+      }
+
+      const trailing = (sseBuffer + decoder.decode()).trim();
+      if (trailing) {
+        handleSseFrame(trailing);
+      }
+
+      updateAssistantTurn(aiTurnId, (prevTurn) =>
+        prevTurn.isStreaming
+          ? {
+              ...prevTurn,
+              isStreaming: false,
+              statusText: undefined,
+              content: prevTurn.content || '已为你整理好相关结果，请查看下方卡片。',
+            }
+          : prevTurn
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      updateAssistantTurn(aiTurnId, () => ({
+        id: aiTurnId,
+        role: 'assistant',
+        isError: true,
+        isStreaming: false,
+        content: '网络连接异常，请稍后重试。',
+      }));
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setSending(false);
     }
   };
@@ -222,6 +392,9 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
             <button
               type="button"
               onClick={() => {
+                abortControllerRef.current?.abort();
+                abortControllerRef.current = null;
+                setSending(false);
                 setTurns([WELCOME_TURN]);
                 setExpandedRagIds({});
               }}
@@ -266,7 +439,14 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
                       <span>暂时无法回复</span>
                     </div>
                   )}
-                  {turn.content}
+                  {turn.isStreaming && !turn.content ? (
+                    <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF6B2C] shrink-0" />
+                      <span>{turn.statusText || '正在思考...'}</span>
+                    </div>
+                  ) : (
+                    turn.content
+                  )}
                 </div>
 
                 {/* Expandable Campus Guide References */}
@@ -417,13 +597,6 @@ export const AiAgentDrawer: React.FC<AiAgentDrawerProps> = ({
               </div>
             );
           })}
-
-          {sending && (
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2">
-              <Loader2 className="w-4 h-4 animate-spin text-[#FF6B2C]" />
-              <span>思考中...</span>
-            </div>
-          )}
         </div>
 
         {/* Quick Prompt Chips */}

@@ -31,8 +31,13 @@ service cloud.firestore {
         || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
+    function isRegisteredStudentUid(uid) {
+      return uid is string && uid.size() >= 16 && uid.size() <= 64 && uid.matches('^student_reg_[a-zA-Z0-9]+$');
+    }
+
     function isKnownCampusRole(uid) {
-      return uid in ['admin_shx614519', 'student_he', 'student_yang', 'student_liu', 'eval_runner'];
+      return uid in ['admin_shx614519', 'student_he', 'student_yang', 'student_liu', 'eval_runner']
+        || isRegisteredStudentUid(uid);
     }
 
     function isRetiredLegacyCampusRole(uid) {
@@ -99,9 +104,12 @@ service cloud.firestore {
     function isHolderOrAdminHandoverCompletion() {
       return existing().status == 'approved_handover'
         && incoming().status == 'completed'
+        && incoming().bountySettled == true
         && incoming().claimantUid == existing().claimantUid
         && incoming().itemId == existing().itemId
         && incoming().handoverCode == existing().handoverCode
+        && (!('loserUid' in existing()) || incoming().loserUid == existing().loserUid)
+        && (!('finderUid' in existing()) || incoming().finderUid == existing().finderUid)
         && (
           isVerifiedAdmin()
           || ('finderUid' in existing() && isOwnerOrAdmin(existing().finderUid))
@@ -123,8 +131,15 @@ service cloud.firestore {
     function isCompletedClaimMutualReview() {
       return existing().status == 'completed'
         && incoming().status == 'completed'
+        && incoming().claimantUid == existing().claimantUid
+        && incoming().itemId == existing().itemId
+        && incoming().handoverCode == existing().handoverCode
         && incoming().diff(existing()).affectedKeys().hasOnly(['reviewedParticipantUids', 'updatedAt'])
-        && isAuthenticatedCaller();
+        && (
+          isOwnerOrAdmin(existing().claimantUid)
+          || ('loserUid' in existing() && isOwnerOrAdmin(existing().loserUid))
+          || ('finderUid' in existing() && isOwnerOrAdmin(existing().finderUid))
+        );
     }
 
     function isValidUser(data) {
@@ -290,6 +305,10 @@ service cloud.firestore {
 
     match /test/{docId} {
       allow get: if isValidId(docId) && isAuthenticatedCaller();
+    }
+
+    match /auth_credentials/{credId} {
+      allow read, write: if false;
     }
 
     match /users/{userId} {

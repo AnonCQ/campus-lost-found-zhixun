@@ -25,6 +25,7 @@ import {
   HandHeart,
   ScanSearch,
 } from 'lucide-react';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   CAMPUS_CATEGORIES,
   CAMPUS_LOCATION_AREAS,
@@ -33,23 +34,42 @@ import {
   composeCampusLocation,
   DEFAULT_MATCHING_CONFIG,
   DetectedObjectBox,
+  EMBEDDING_MODEL_VERSION,
+  getDeterministicEmbeddingId,
   ImageEmbedding,
   LostFoundItem,
   MatchRecord,
   UserProfile,
 } from '../types/models';
-import { processImageExifAndSha256, uploadCleanedImageToStorage } from '../lib/firebase';
+import { db, processImageExifAndSha256, uploadCleanedImageToStorage } from '../lib/firebase';
 import {
+  ensureClientEmbeddingsLoaded,
+  getCachedClientEmbeddings,
   getOrEncodeCachedEmbedding,
   publishItemWithRecognitionWorkflow,
   runAndPersistMatchesForItem,
-  sendInSiteMessage,
 } from '../services/firestoreService';
 import { executeThreeWayRecallAndRerank } from '../services/matchingEngine';
 import { ResilientItemImage } from './QrCodeSvg';
 import type { AgentPublishDraft } from './AiAgentDrawer';
 
 type EvaluatedCandidate = ReturnType<typeof executeThreeWayRecallAndRerank>['matches'][number];
+
+interface PrewarmAiEntry {
+  sha256: string;
+  promise: Promise<{
+    recogData: Record<string, any> | null;
+    embResult: { embedding: ImageEmbedding; cacheHit: boolean } | null;
+  }>;
+  recogData: Record<string, any> | null;
+  embResult: { embedding: ImageEmbedding; cacheHit: boolean } | null;
+}
+
+interface PrewarmUploadEntry {
+  sha256: string;
+  itemId: string;
+  promise: Promise<{ imageUrl: string; storagePath: string }>;
+}
 
 interface SmartMatchWizardViewProps {
   items: LostFoundItem[];
@@ -69,6 +89,15 @@ function getCurrentLocalDateTimeValue(): string {
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
   return local.toISOString().slice(0, 16);
+}
+
+function mergeEmbeddingLists(a: ImageEmbedding[], b: ImageEmbedding[]): ImageEmbedding[] {
+  if (b.length === 0) return a;
+  if (a.length === 0) return b;
+  const map = new Map<string, ImageEmbedding>();
+  for (const emb of b) map.set(emb.id, emb);
+  for (const emb of a) map.set(emb.id, emb);
+  return Array.from(map.values());
 }
 
 export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
@@ -124,6 +153,10 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  // Background pre-warming caches for 0ms match & publish on image upload
+  const prewarmAiRef = useRef<PrewarmAiEntry | null>(null);
+  const prewarmUploadRef = useRef<PrewarmUploadEntry | null>(null);
+
   // Matching & publishing state
   const [matchingNow, setMatchingNow] = useState(false);
   const [publishingNow, setPublishingNow] = useState(false);
@@ -134,6 +167,11 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
   const [publishedSuccessItem, setPublishedSuccessItem] = useState<LostFoundItem | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [draftItemId, setDraftItemId] = useState<string>(() => `item_lost_${Date.now()}`);
+
+  // Pre-load candidate 3072D embeddings in background as soon as wizard opens
+  useEffect(() => {
+    void ensureClientEmbeddingsLoaded();
+  }, []);
 
   useEffect(() => {
     if (!initialDraft) return;
@@ -180,6 +218,66 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
     }
   };
 
+  const applyRecognitionPayloadToForm = (
+    recogData: Record<string, any> | null,
+    hasVisual: boolean,
+    currentTitle: string,
+    currentDesc: string
+  ) => {
+    if (!recogData) return;
+    const mapped: CampusCategory | undefined = recogData?.mappedCampusCategory;
+    if (mapped && mapped !== 'unknown' && !userManuallySelectedCategory) {
+      setCampusCategory((prev) => (userManuallySelectedCategory ? prev : mapped));
+    }
+    if (recogData?.color && recogData.color !== '未知') {
+      setColor((prev) => (prev.trim() ? prev : recogData.color));
+    }
+    if (recogData?.brand) {
+      setBrand((prev) => (prev.trim() ? prev : recogData.brand));
+    }
+
+    if (hasVisual) {
+      const boxes: DetectedObjectBox[] = Array.isArray(recogData?.detectedObjects)
+        ? recogData.detectedObjects
+        : Array.isArray(recogData?.bbox) &&
+          recogData.bbox.length === 4 &&
+          recogData.bbox[2] > recogData.bbox[0] &&
+          recogData.bbox[3] > recogData.bbox[1]
+        ? [
+            {
+              label:
+                recogData.labelZh ||
+                recogData.suggestedTitle ||
+                recogData.rawModelClass ||
+                '识别物品',
+              rawModelClass: recogData.rawModelClass || 'object',
+              campusCategory: mapped || 'unknown',
+              confidence: typeof recogData.confidence === 'number' ? recogData.confidence : 0.8,
+              bbox: recogData.bbox as [number, number, number, number],
+              color: recogData.color || undefined,
+              brand: recogData.brand || undefined,
+            },
+          ]
+        : [];
+      setDetectedBoxes(boxes);
+      setActiveBoxIndex(0);
+
+      const nextSuggestedTitle = String(
+        recogData?.suggestedTitle || recogData?.labelZh || ''
+      ).trim();
+      const nextVisualDesc = String(recogData?.visualDescription || '').trim();
+      setSuggestedTitle(nextSuggestedTitle);
+      setVisualDescription(nextVisualDesc);
+
+      if (!currentTitle && nextSuggestedTitle) {
+        setTitle((prev) => (prev.trim() ? prev : nextSuggestedTitle));
+      }
+      if (!currentDesc && nextVisualDesc) {
+        setDescription((prev) => (prev.trim() ? prev : nextVisualDesc));
+      }
+    }
+  };
+
   const runQuickCategoryRecognition = async (opts: {
     b64?: string;
     mType?: string;
@@ -195,6 +293,11 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
     const hasVisual = Boolean(b64 || imgUrl);
     if (!hasVisual && !titleText && !descText) return;
 
+    // Skip redundant text-blur recognition when visual pre-warming for the uploaded image already ran
+    if (!opts.b64 && hasVisual && imageSha256 && prewarmAiRef.current?.sha256 === imageSha256) {
+      return;
+    }
+
     if (hasVisual) {
       setRecognizingImage(true);
     }
@@ -209,7 +312,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         body: JSON.stringify({
           taskId: `task_auto_${Date.now()}`,
           itemId: draftItemId,
-          idempotencyKey: `idem_auto_${draftItemId}_${titleText.slice(0, 16)}_${hasVisual ? 'img' : 'txt'}`,
+          idempotencyKey: `idem_auto_${imageSha256 || draftItemId}_${titleText.slice(0, 16)}_${hasVisual ? 'img' : 'txt'}`,
           base64Image: b64 || undefined,
           mimeType: mType,
           imageUrl: imgUrl || undefined,
@@ -219,51 +322,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
       });
       if (!resp.ok) return;
       const recogData = await resp.json();
-      const mapped: CampusCategory | undefined = recogData?.mappedCampusCategory;
-      if (mapped && mapped !== 'unknown' && !userManuallySelectedCategory) {
-        setCampusCategory(mapped);
-      }
-      if (!color.trim() && recogData?.color && recogData.color !== '未知') {
-        setColor(recogData.color);
-      }
-      if (!brand.trim() && recogData?.brand) {
-        setBrand(recogData.brand);
-      }
-
-      if (hasVisual) {
-        const boxes: DetectedObjectBox[] = Array.isArray(recogData?.detectedObjects)
-          ? recogData.detectedObjects
-          : Array.isArray(recogData?.bbox) &&
-            recogData.bbox.length === 4 &&
-            recogData.bbox[2] > recogData.bbox[0] &&
-            recogData.bbox[3] > recogData.bbox[1]
-          ? [
-              {
-                label: recogData.labelZh || recogData.suggestedTitle || recogData.rawModelClass || '识别物品',
-                rawModelClass: recogData.rawModelClass || 'object',
-                campusCategory: mapped || 'unknown',
-                confidence: typeof recogData.confidence === 'number' ? recogData.confidence : 0.8,
-                bbox: recogData.bbox as [number, number, number, number],
-                color: recogData.color || undefined,
-                brand: recogData.brand || undefined,
-              },
-            ]
-          : [];
-        setDetectedBoxes(boxes);
-        setActiveBoxIndex(0);
-
-        const nextSuggestedTitle = String(recogData?.suggestedTitle || recogData?.labelZh || '').trim();
-        const nextVisualDesc = String(recogData?.visualDescription || '').trim();
-        setSuggestedTitle(nextSuggestedTitle);
-        setVisualDescription(nextVisualDesc);
-
-        if (!titleText && nextSuggestedTitle) {
-          setTitle(nextSuggestedTitle);
-        }
-        if (!descText && nextVisualDesc) {
-          setDescription(nextVisualDesc);
-        }
-      }
+      applyRecognitionPayloadToForm(recogData, hasVisual, titleText, descText);
     } catch {
       // Non-blocking quick recognition
     } finally {
@@ -272,6 +331,108 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         setRecognizingImage(false);
       }
     }
+  };
+
+  /**
+   * Immediately kicks off Cloud Storage upload + Gemini vision recognition + 3072D embedding
+   * concurrently in the background the moment an image is picked or photographed.
+   */
+  const startParallelImagePrewarm = (processed: {
+    sha256: string;
+    dataUrl: string;
+    base64Data: string;
+    mimeType: string;
+    cleanBlob: Blob;
+  }) => {
+    const activeItemId = draftItemId || `item_${roleMode}_${Date.now()}`;
+    if (!draftItemId) {
+      setDraftItemId(activeItemId);
+    }
+
+    // 1. Background Cloud Storage upload while user fills out form fields
+    const uploadPromise = uploadCleanedImageToStorage(
+      activeItemId,
+      processed.sha256,
+      processed.cleanBlob,
+      processed.dataUrl
+    );
+    prewarmUploadRef.current = {
+      sha256: processed.sha256,
+      itemId: activeItemId,
+      promise: uploadPromise,
+    };
+
+    // 2. Parallel Vision Recognition + 3072D Embedding encoding
+    setRecognizingImage(true);
+    const titleSnap = title.trim();
+    const descSnap = description.trim();
+    const categorySnap = campusCategory;
+    const colorSnap = color.trim() || '未知';
+
+    const recogPromise = (async (): Promise<Record<string, any> | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
+      try {
+        const resp = await fetch('/api/tasks/recognize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            taskId: `task_prewarm_${processed.sha256.slice(0, 12)}`,
+            itemId: activeItemId,
+            idempotencyKey: `idem_img_${processed.sha256}`,
+            base64Image: processed.base64Data,
+            mimeType: processed.mimeType,
+            title: titleSnap,
+            description: descSnap,
+          }),
+        });
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        if (prewarmAiRef.current?.sha256 === processed.sha256) {
+          prewarmAiRef.current.recogData = data;
+          applyRecognitionPayloadToForm(data, true, titleSnap, descSnap);
+        }
+        return data;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+        if (prewarmAiRef.current?.sha256 === processed.sha256) {
+          setRecognizingImage(false);
+        }
+      }
+    })();
+
+    const embPromise = getOrEncodeCachedEmbedding({
+      sha256: processed.sha256,
+      itemId: activeItemId,
+      base64Image: processed.base64Data,
+      mimeType: processed.mimeType,
+      imageUrl: processed.dataUrl,
+      title: titleSnap,
+      description: descSnap,
+      categoryHint: categorySnap,
+      colorHint: colorSnap,
+    })
+      .then((res) => {
+        if (prewarmAiRef.current?.sha256 === processed.sha256) {
+          prewarmAiRef.current.embResult = res;
+        }
+        return res;
+      })
+      .catch(() => null);
+
+    const entry: PrewarmAiEntry = {
+      sha256: processed.sha256,
+      recogData: null,
+      embResult: null,
+      promise: Promise.all([recogPromise, embPromise]).then(([recogData, embResult]) => ({
+        recogData,
+        embResult,
+      })),
+    };
+    prewarmAiRef.current = entry;
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -290,11 +451,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
       setMimeType(processed.mimeType);
       setImageSha256(processed.sha256);
       setCleanBlob(processed.cleanBlob);
-      void runQuickCategoryRecognition({
-        b64: processed.base64Data,
-        mType: processed.mimeType,
-        imgUrl: processed.dataUrl,
-      });
+      startParallelImagePrewarm(processed);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '图片处理失败');
     }
@@ -359,11 +516,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
           setMimeType(processed.mimeType);
           setImageSha256(processed.sha256);
           setCleanBlob(processed.cleanBlob);
-          void runQuickCategoryRecognition({
-            b64: processed.base64Data,
-            mType: processed.mimeType,
-            imgUrl: processed.dataUrl,
-          });
+          startParallelImagePrewarm(processed);
         } catch (err) {
           setErrorMsg(err instanceof Error ? err.message : '拍照处理失败');
         }
@@ -399,40 +552,73 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
       const composedLoc = composeCampusLocation(locationArea, locationDetail);
       const hasImageInput = Boolean(base64Image || previewUrl);
 
-      const [recogSettled, embSettled] = await Promise.allSettled([
-        fetch('/api/tasks/recognize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            taskId: `task_${tempId}`,
-            itemId: tempId,
-            idempotencyKey: `idem_${tempId}`,
-            base64Image: base64Image || undefined,
-            mimeType,
-            imageUrl: previewUrl || undefined,
-            title: title.trim(),
-            description: description.trim(),
-            userCategoryHint: campusCategory,
-          }),
-        }),
-        hasImageInput
-          ? getOrEncodeCachedEmbedding({
-              sha256: sha,
-              itemId: tempId,
-              base64Image: base64Image || undefined,
-              mimeType,
-              imageUrl: previewUrl || undefined,
-              title: title.trim(),
-              description: description.trim(),
-              categoryHint: campusCategory,
-              colorHint: color || '未知',
-            })
-          : Promise.resolve(null),
+      let recogData: Record<string, any> = {};
+      let embRes: { embedding: ImageEmbedding; cacheHit: boolean } | null = null;
+
+      // Reuse pre-warmed vision + embedding results if the image was already processed on upload!
+      const matchingPrewarm =
+        hasImageInput && imageSha256 && prewarmAiRef.current?.sha256 === imageSha256
+          ? prewarmAiRef.current
+          : null;
+
+      const [loadedClientEmbs] = await Promise.all([
+        ensureClientEmbeddingsLoaded(),
+        (async () => {
+          if (matchingPrewarm) {
+            const warmed = await matchingPrewarm.promise;
+            if (warmed.recogData) recogData = warmed.recogData;
+            if (warmed.embResult) embRes = warmed.embResult;
+          }
+
+          const needRecog = !recogData || Object.keys(recogData).length === 0;
+          const needEmb = hasImageInput && !embRes;
+
+          if (needRecog || needEmb) {
+            const [recogSettled, embSettled] = await Promise.allSettled([
+              needRecog
+                ? fetch('/api/tasks/recognize', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                      taskId: `task_${tempId}`,
+                      itemId: tempId,
+                      idempotencyKey: imageSha256 ? `idem_img_${imageSha256}` : `idem_${tempId}`,
+                      base64Image: base64Image || undefined,
+                      mimeType,
+                      imageUrl: previewUrl || undefined,
+                      title: title.trim(),
+                      description: description.trim(),
+                      userCategoryHint: campusCategory,
+                    }),
+                  })
+                : Promise.resolve(null),
+              needEmb
+                ? getOrEncodeCachedEmbedding({
+                    sha256: sha,
+                    itemId: tempId,
+                    base64Image: base64Image || undefined,
+                    mimeType,
+                    imageUrl: previewUrl || undefined,
+                    title: title.trim(),
+                    description: description.trim(),
+                    categoryHint: campusCategory,
+                    colorHint: color || '未知',
+                  })
+                : Promise.resolve(embRes),
+            ]);
+
+            if (needRecog) {
+              const recogResp = recogSettled.status === 'fulfilled' ? recogSettled.value : null;
+              recogData = recogResp && recogResp.ok ? await recogResp.json() : {};
+            }
+            if (needEmb) {
+              embRes = embSettled.status === 'fulfilled' ? embSettled.value : null;
+            }
+          }
+        })(),
       ]);
 
-      const recogResp = recogSettled.status === 'fulfilled' ? recogSettled.value : null;
-      const recogData = recogResp && recogResp.ok ? await recogResp.json() : {};
       const mappedCat: CampusCategory | undefined = recogData.mappedCampusCategory;
 
       // M1: Automatically apply recognised campusCategory to the form when recognition completes
@@ -457,8 +643,6 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         ? recogData.keywords
         : [];
 
-      const embRes = embSettled.status === 'fulfilled' ? embSettled.value : null;
-
       if (hasImageInput && Array.isArray(recogData.detectedObjects) && recogData.detectedObjects.length > 0) {
         setDetectedBoxes(recogData.detectedObjects);
         setActiveBoxIndex(0);
@@ -466,6 +650,9 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
       if (hasImageInput && recogData.visualDescription) {
         setVisualDescription(String(recogData.visualDescription));
       }
+
+      const resolvedEmb = (embRes as { embedding: ImageEmbedding; cacheHit: boolean } | null)
+        ?.embedding;
 
       const virtualItem: LostFoundItem = {
         id: tempId,
@@ -497,7 +684,7 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
         visualDescription: recogData.visualDescription || visualDescription || undefined,
         imageUrl: previewUrl,
         imageSha256: sha,
-        embeddingId: embRes?.embedding?.id,
+        embeddingId: resolvedEmb?.id,
         status: 'matching',
         ownerUid: currentUser.uid,
         ownerName: currentUser.displayName,
@@ -511,19 +698,46 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
           it.status !== 'returned'
       );
 
+      const allEmbeddings = mergeEmbeddingLists(
+        embeddings,
+        loadedClientEmbs.length > 0 ? loadedClientEmbs : getCachedClientEmbeddings()
+      );
+
       const embByItemId = new Map<string, ImageEmbedding>();
-      const embById = new Map<string, ImageEmbedding>(embeddings.map((e) => [e.id, e]));
-      if (embRes?.embedding) {
-        embById.set(embRes.embedding.id, embRes.embedding);
+      const embById = new Map<string, ImageEmbedding>(allEmbeddings.map((e) => [e.id, e]));
+      const embBySha = new Map<string, ImageEmbedding>(
+        allEmbeddings.filter((e) => Boolean(e.sha256)).map((e) => [e.sha256, e])
+      );
+      const embByDirectItemId = new Map<string, ImageEmbedding>(
+        allEmbeddings.filter((e) => Boolean(e.itemId)).map((e) => [e.itemId!, e])
+      );
+      if (resolvedEmb) {
+        embById.set(resolvedEmb.id, resolvedEmb);
+        if (resolvedEmb.sha256) {
+          embBySha.set(resolvedEmb.sha256, resolvedEmb);
+        }
       }
 
       for (const it of oppositeItems) {
+        let resolved: ImageEmbedding | undefined;
         if (it.embeddingId && embById.has(it.embeddingId)) {
-          embByItemId.set(it.id, embById.get(it.embeddingId)!);
+          resolved = embById.get(it.embeddingId);
+        } else if (embByDirectItemId.has(it.id)) {
+          resolved = embByDirectItemId.get(it.id);
+        } else if (it.imageSha256 && embBySha.has(it.imageSha256)) {
+          resolved = embBySha.get(it.imageSha256);
+        } else if (it.imageSha256) {
+          const detId = getDeterministicEmbeddingId(it.imageSha256, EMBEDDING_MODEL_VERSION);
+          if (embById.has(detId)) {
+            resolved = embById.get(detId);
+          }
+        }
+        if (resolved) {
+          embByItemId.set(it.id, resolved);
         }
       }
-      if (embRes?.embedding) {
-        embByItemId.set(virtualItem.id, embRes.embedding);
+      if (resolvedEmb) {
+        embByItemId.set(virtualItem.id, resolvedEmb);
       }
 
       const recallAndRerank = executeThreeWayRecallAndRerank(
@@ -576,25 +790,44 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
     setPublishingNow(true);
     setErrorMsg(null);
 
+    const stableItemId = draftItemId || `item_${roleMode}_${Date.now()}`;
+    if (!draftItemId) {
+      setDraftItemId(stableItemId);
+    }
+
     let publishTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
       const publishWorkflowPromise = (async () => {
         let finalImageUrl = previewUrl;
         let finalStoragePath = '';
-        const stableItemId = draftItemId || `item_${roleMode}_${Date.now()}`;
 
-        if (cleanBlob && imageSha256) {
-          const up = await uploadCleanedImageToStorage(
-            stableItemId,
-            imageSha256,
-            cleanBlob,
-            previewUrl
-          );
-          finalImageUrl = up.imageUrl;
-          finalStoragePath = up.storagePath;
-        } else if (previewUrl) {
-          finalStoragePath = `items/${imageSha256 || 'upload'}.jpg`;
-        }
+        // Resolve Storage upload + pre-warmed AI tasks concurrently
+        const uploadTask = (async () => {
+          if (cleanBlob && imageSha256) {
+            if (prewarmUploadRef.current?.sha256 === imageSha256) {
+              return prewarmUploadRef.current.promise;
+            }
+            return uploadCleanedImageToStorage(
+              stableItemId,
+              imageSha256,
+              cleanBlob,
+              previewUrl
+            );
+          }
+          return {
+            imageUrl: previewUrl,
+            storagePath: previewUrl ? `items/${imageSha256 || 'upload'}.jpg` : '',
+          };
+        })();
+
+        const prewarmAiTask =
+          imageSha256 && prewarmAiRef.current?.sha256 === imageSha256
+            ? prewarmAiRef.current.promise
+            : Promise.resolve({ recogData: null, embResult: null });
+
+        const [up, warmedAi] = await Promise.all([uploadTask, prewarmAiTask]);
+        finalImageUrl = up.imageUrl;
+        finalStoragePath = up.storagePath;
 
         const composedLoc = composeCampusLocation(locationArea, locationDetail);
         const result = await publishItemWithRecognitionWorkflow({
@@ -620,6 +853,9 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
           base64Image: base64Image || undefined,
           mimeType,
           actor: currentUser,
+          knownItems: items,
+          prewarmedRecognition: warmedAi.recogData,
+          prewarmedEmbedding: warmedAi.embResult,
         });
 
         // M1: Sync form's category dropdown with the recognised category applied to the published item
@@ -627,51 +863,86 @@ export const SmartMatchWizardView: React.FC<SmartMatchWizardViewProps> = ({
           setCampusCategory(result.item.campusCategory);
         }
 
-        const matchRes = await runAndPersistMatchesForItem(
-          result.item,
-          [
-            result.item,
-            ...items.filter(
-              (i) =>
-                i.status !== 'delisted' &&
-                i.status !== 'returned' &&
-                i.id !== result.item.id
-            ),
-          ],
-          embeddings,
-          matches
-        );
-
-        // Requirement 6: If a high-score match (>= 58.0) is found on publish, also create a system notification message
-        const topMatch = matchRes.updatedMatches.sort((a, b) => b.totalScore - a.totalScore)[0];
-        if (topMatch && topMatch.totalScore >= DEFAULT_MATCHING_CONFIG.decisionThreshold) {
-          const oppId =
-            result.item.type === 'lost' ? topMatch.foundItemId : topMatch.lostItemId;
-          const oppItem = items.find((i) => i.id === oppId);
-          if (oppItem && oppItem.ownerUid !== currentUser.uid) {
-            await sendInSiteMessage({
-              itemId: oppItem.id,
-              itemTitle: oppItem.title,
-              content: `【系统匹配提醒】您新发布的《${result.item.title}》与《${oppItem.title}》匹配度达 ${topMatch.totalScore.toFixed(0)}%，请点击查看核对。`,
-              actor: currentUser,
-              receiverUid: oppItem.ownerUid,
-            });
-          }
-        }
-
-        await onDataMutated();
+        // Complete UI state & navigate immediately without blocking on secondary match persistence!
         setPublishedSuccessItem(result.item);
         onPublishedNewItem(result.item);
+
+        void (async () => {
+          try {
+            const loadedEmbs = await ensureClientEmbeddingsLoaded();
+            const baseEmbs = mergeEmbeddingLists(embeddings, loadedEmbs);
+            const mergedEmbeddings = result.embedding
+              ? [result.embedding, ...baseEmbs.filter((e) => e.id !== result.embedding!.id)]
+              : baseEmbs;
+
+            await runAndPersistMatchesForItem(
+              result.item,
+              [
+                result.item,
+                ...items.filter(
+                  (i) =>
+                    i.status !== 'delisted' &&
+                    i.status !== 'returned' &&
+                    i.id !== result.item.id
+                ),
+              ],
+              mergedEmbeddings,
+              matches
+            );
+            await onDataMutated();
+          } catch {
+            // Non-blocking background match persistence
+          }
+        })();
       })();
 
       const timeoutGuardPromise = new Promise<never>((_, reject) => {
         publishTimeoutHandle = setTimeout(() => {
-          reject(new Error('发布请求超时，请点击重试'));
+          reject(new Error('发布请求等待超时'));
         }, 20000);
       });
 
       await Promise.race([publishWorkflowPromise, timeoutGuardPromise]);
     } catch (err) {
+      // P1-3: Check persisted Firestore item/task state so a completed or degraded background publish can recover independently
+      try {
+        const persistedItemSnap = await getDoc(doc(db, 'items', stableItemId));
+        if (persistedItemSnap.exists()) {
+          const persistedItem = persistedItemSnap.data() as LostFoundItem;
+          if (
+            persistedItem.recognitionStatus === 'succeeded' ||
+            persistedItem.status === 'matching'
+          ) {
+            setPublishedSuccessItem(persistedItem);
+            onPublishedNewItem(persistedItem);
+            void (async () => {
+              try {
+                const loadedEmbs = await ensureClientEmbeddingsLoaded();
+                await runAndPersistMatchesForItem(
+                  persistedItem,
+                  [
+                    persistedItem,
+                    ...items.filter(
+                      (i) =>
+                        i.status !== 'delisted' &&
+                        i.status !== 'returned' &&
+                        i.id !== persistedItem.id
+                    ),
+                  ],
+                  mergeEmbeddingLists(embeddings, loadedEmbs),
+                  matches
+                );
+                await onDataMutated();
+              } catch {
+                // Ignore background match recovery error
+              }
+            })();
+            return;
+          }
+        }
+      } catch {
+        // Ignore recovery lookup failure and surface original error
+      }
       setErrorMsg(err instanceof Error ? err.message : '发布失败，请点击重试');
     } finally {
       if (publishTimeoutHandle) clearTimeout(publishTimeoutHandle);

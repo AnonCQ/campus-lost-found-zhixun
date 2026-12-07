@@ -61,6 +61,7 @@ interface MessagesCenterViewProps {
   onOpenItemDetail: (item: LostFoundItem) => void;
   onOpenUserProfile: (user: UserProfile) => void;
   onDataMutated: () => Promise<void>;
+  onOptimisticMessage?: (msg: MessageRecord) => void;
 }
 
 const QUICK_REPLIES = [
@@ -100,7 +101,8 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
   onSelectThread,
   onOpenItemDetail,
   onOpenUserProfile,
-  onDataMutated,
+  onDataMutated: _onDataMutated,
+  onOptimisticMessage,
 }) => {
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
@@ -143,6 +145,15 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
     action: 'confirm' | 'exclude'
   ) => {
     setSubmittingMatchFeedback(action);
+    const previousAlert = selectedMatchAlert;
+    if (action === 'exclude') {
+      setSelectedMatchAlert(null);
+    } else {
+      setSelectedMatchAlert({
+        ...alert,
+        match: { ...alert.match, status: 'confirmed' },
+      });
+    }
     try {
       await updateMatchStatusWithFeedback(
         alert.match,
@@ -150,15 +161,8 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
         action === 'confirm' ? '用户确认智能匹配线索高度吻合' : '用户核对后排除误报（非同一物品）',
         currentUser
       );
-      await onDataMutated();
-      if (action === 'exclude') {
-        setSelectedMatchAlert(null);
-      } else {
-        setSelectedMatchAlert({
-          ...alert,
-          match: { ...alert.match, status: 'confirmed' },
-        });
-      }
+    } catch {
+      setSelectedMatchAlert(previousAlert);
     } finally {
       setSubmittingMatchFeedback(null);
     }
@@ -420,24 +424,40 @@ export const MessagesCenterView: React.FC<MessagesCenterViewProps> = ({
     const text = (customContent ?? replyText).trim();
     if (!text) return;
 
+    const targetItem = activeThread.item;
+    const receiverUid = activeThread.counterpartyUid;
+    if (!receiverUid || receiverUid === currentUser.uid) return;
+
+    const resolvedTitle =
+      targetItem?.title ||
+      (activeThread.itemId === 'admin_support' ? '联系失物招领服务台' : '物品沟通私信');
+
+    if (!customContent) {
+      setReplyText('');
+    }
+
+    const optimisticMsg: MessageRecord = {
+      id: `opt_msg_${Date.now()}`,
+      itemId: activeThread.itemId,
+      itemTitle: resolvedTitle,
+      senderUid: currentUser.uid,
+      senderName: currentUser.displayName,
+      receiverUid,
+      content: text,
+      createdAt: new Date().toISOString(),
+    };
+    onOptimisticMessage?.(optimisticMsg);
+
     setSending(true);
     try {
-      const targetItem = activeThread.item;
-      const receiverUid = activeThread.counterpartyUid;
-      if (!receiverUid || receiverUid === currentUser.uid) return;
-
       const sentMsg = await sendInSiteMessage({
         itemId: activeThread.itemId,
-        itemTitle:
-          targetItem?.title ||
-          (activeThread.itemId === 'admin_support' ? '联系失物招领服务台' : '物品沟通私信'),
+        itemTitle: resolvedTitle,
         content: text,
         actor: currentUser,
         receiverUid,
       });
       void persistReadNotifications([`chat_${activeThread.threadKey}::${sentMsg.id}`]);
-      if (!customContent) setReplyText('');
-      await onDataMutated();
     } finally {
       setSending(false);
     }

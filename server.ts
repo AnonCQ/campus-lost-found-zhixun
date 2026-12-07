@@ -16,6 +16,7 @@ import { createServer as createViteServer } from 'vite';
 import fs from 'fs';
 import path from 'path';
 import nodeCrypto from 'crypto';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
@@ -29,14 +30,25 @@ import {
   getDoc,
   getDocs,
   getFirestore as getClientFirestore,
+  query,
+  setDoc,
+  updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from './src/firebase-applet-config.json' with { type: 'json' };
 import {
+  type CampusSessionPayload,
+  extractVerifiedSessionFromHeaders,
   getSmsConfiguration,
   getSmtpConfiguration,
+  hydrateRegisteredAccount,
+  issueCampusSessionToken,
+  registerCampusAccount,
+  type RegisteredAccountRecord,
   sendEmailVerificationCode,
   sendSmsVerificationCode,
+  timingSafeStringEqual,
   verifyEmailCodeLogin,
   verifyPasswordLogin,
   verifySmsCodeLogin,
@@ -45,6 +57,7 @@ import {
   ADMIN_WHITELIST_EMAIL,
   type AuditLog,
   type ClaimRecord,
+  DEFAULT_MATCHING_CONFIG,
   type DetectedObjectBox,
   EMBEDDING_MODEL_VERSION,
   GEMINI_MODEL,
@@ -54,7 +67,9 @@ import {
   type MatchRecord,
   MODEL_TO_CAMPUS_CATEGORY_MAP,
   RECOGNITION_MODEL_VERSION,
+  resolveClaimRoleActors,
   type UserProfile,
+  type WalletTransaction,
 } from './src/types/models.ts';
 import { campusRagService } from './server/ragService.ts';
 import {
@@ -99,6 +114,9 @@ const serverFirebaseApp = initializeClientApp(firebaseConfig, 'server-seed-worke
 const serverClientAuth = getClientAuth(serverFirebaseApp);
 const serverClientDb = getClientFirestore(serverFirebaseApp, firebaseConfig.firestoreDatabaseId);
 
+// Track whether Admin SDK Firestore IAM is available so Starter Tier skips failed gRPC retries immediately
+let adminFirestoreAvailable: boolean | null = null;
+
 async function ensureServerClientAuth(): Promise<void> {
   if (!serverClientAuth.currentUser) {
     try {
@@ -109,28 +127,67 @@ async function ensureServerClientAuth(): Promise<void> {
   }
 }
 
-async function loadLiveCampusSnapshot(): Promise<LiveCampusSnapshot> {
-  await ensureServerClientAuth();
-  const [usersSnap, itemsSnap, embeddingsSnap, matchesSnap, claimsSnap] = await Promise.all([
-    getDocs(collection(serverClientDb, 'users')),
-    getDocs(collection(serverClientDb, 'items')),
-    getDocs(collection(serverClientDb, 'image_embeddings')),
-    getDocs(collection(serverClientDb, 'matches')),
-    getDocs(collection(serverClientDb, 'claims')),
-  ]);
-  return {
-    users: usersSnap.docs.map((d) => ({ uid: d.id, ...(d.data() as object) }) as UserProfile),
-    items: itemsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as LostFoundItem),
-    embeddings: embeddingsSnap.docs.map(
-      (d) => ({ id: d.id, ...(d.data() as object) }) as ImageEmbedding
-    ),
-    matches: matchesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as MatchRecord),
-    claims: claimsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as ClaimRecord),
-  };
+const CAMPUS_SNAPSHOT_TTL_MS = 15_000;
+let cachedCampusSnapshot: { data: LiveCampusSnapshot; expiresAt: number } | null = null;
+let campusSnapshotInFlight: Promise<LiveCampusSnapshot> | null = null;
+
+function invalidateCampusSnapshotCache(): void {
+  cachedCampusSnapshot = null;
+}
+
+async function loadLiveCampusSnapshot(forceRefresh = false): Promise<LiveCampusSnapshot> {
+  const now = Date.now();
+  if (!forceRefresh && cachedCampusSnapshot && cachedCampusSnapshot.expiresAt > now) {
+    return cachedCampusSnapshot.data;
+  }
+  if (!forceRefresh && campusSnapshotInFlight) {
+    return campusSnapshotInFlight;
+  }
+
+  campusSnapshotInFlight = (async () => {
+    await ensureServerClientAuth();
+    const [usersSnap, itemsSnap, embeddingsSnap, matchesSnap, claimsSnap] = await Promise.all([
+      getDocs(collection(serverClientDb, 'users')),
+      getDocs(collection(serverClientDb, 'items')),
+      getDocs(collection(serverClientDb, 'image_embeddings')),
+      getDocs(collection(serverClientDb, 'matches')),
+      getDocs(collection(serverClientDb, 'claims')),
+    ]);
+    const snapshot: LiveCampusSnapshot = {
+      users: usersSnap.docs.map((d) => ({ uid: d.id, ...(d.data() as object) }) as UserProfile),
+      items: itemsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as LostFoundItem),
+      embeddings: embeddingsSnap.docs.map(
+        (d) => ({ id: d.id, ...(d.data() as object) }) as ImageEmbedding
+      ),
+      matches: matchesSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as MatchRecord),
+      claims: claimsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as object) }) as ClaimRecord),
+    };
+    cachedCampusSnapshot = {
+      data: snapshot,
+      expiresAt: Date.now() + CAMPUS_SNAPSHOT_TTL_MS,
+    };
+    return snapshot;
+  })().finally(() => {
+    campusSnapshotInFlight = null;
+  });
+
+  return campusSnapshotInFlight;
+}
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries = 300): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
 }
 
 // Initialize @google/genai client (Server-Side Only)
-// Vision recognition & reasoning strictly use GEMINI_MODEL = 'gemini-4-carbon'.
+// Vision recognition & reasoning strictly use GEMINI_MODEL = 'gemini-4-hydrogen'.
 // Image embeddings strictly use EMBEDDING_MODEL_VERSION = 'gemini-embedding-2' via ai.models.embedContent.
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -142,6 +199,8 @@ const ai = new GoogleGenAI({
 });
 
 const taskResultByIdempotencyKey = new Map<string, Record<string, unknown>>();
+const visionCacheByContentKey = new Map<string, Record<string, unknown>>();
+const matchExplainCache = new Map<string, string>();
 const realVectorCacheByShaAndModel = new Map<string, number[]>();
 
 /**
@@ -345,19 +404,25 @@ async function buildRealVectorsForSeedItems(forceRefresh = false): Promise<Map<s
   }
 
   const vectorsBySha = new Map<string, number[]>();
-  for (const [expectedSha256, imageUrl] of uniqueBySha.entries()) {
-    const { base64Data, mimeType } = await resolveImageBytes({ imageUrl });
-    const rawBuf = Buffer.from(base64Data, 'base64');
-    const computedSha256 = `sha256_${nodeCrypto.createHash('sha256').update(rawBuf).digest('hex')}`;
-    const effectiveSha256 = computedSha256 || expectedSha256;
-    const encoded = await encodeRealImageEmbeddingFromBytes({
-      sha256: effectiveSha256,
-      base64Data,
-      mimeType,
-    });
-    vectorsBySha.set(expectedSha256, encoded.vector);
-    if (effectiveSha256 !== expectedSha256) {
-      vectorsBySha.set(effectiveSha256, encoded.vector);
+  const encodedEntries = await Promise.all(
+    Array.from(uniqueBySha.entries()).map(async ([expectedSha256, imageUrl]) => {
+      const { base64Data, mimeType } = await resolveImageBytes({ imageUrl });
+      const rawBuf = Buffer.from(base64Data, 'base64');
+      const computedSha256 = `sha256_${nodeCrypto.createHash('sha256').update(rawBuf).digest('hex')}`;
+      const effectiveSha256 = computedSha256 || expectedSha256;
+      const encoded = await encodeRealImageEmbeddingFromBytes({
+        sha256: effectiveSha256,
+        base64Data,
+        mimeType,
+      });
+      return { expectedSha256, effectiveSha256, vector: encoded.vector };
+    })
+  );
+
+  for (const entry of encodedEntries) {
+    vectorsBySha.set(entry.expectedSha256, entry.vector);
+    if (entry.effectiveSha256 !== entry.expectedSha256) {
+      vectorsBySha.set(entry.effectiveSha256, entry.vector);
     }
   }
   return vectorsBySha;
@@ -408,13 +473,17 @@ async function executeDeterministicServerSeed(
     ];
     const expectedSeedUserUids = SEED_USERS.map((u) => u.uid);
 
-    // 1. Try firebase-admin first
+    // 1. Try firebase-admin first (only if not already proven unavailable on Starter Tier)
     try {
+      if (adminFirestoreAvailable === false) {
+        throw new Error('SKIP_ADMIN_FIRESTORE_STARTER_TIER');
+      }
       const [existingItemsSnap, existingEmbSnap, existingUsersSnap] = await Promise.all([
         adminDb.collection('items').get(),
         adminDb.collection('image_embeddings').get(),
         adminDb.collection('users').get(),
       ]);
+      adminFirestoreAvailable = true;
       const allRealEmbeddingsValid =
         existingEmbSnap.size === expectedSeedEmbeddingIds.size &&
         existingEmbSnap.docs.every((d) => {
@@ -553,6 +622,7 @@ async function executeDeterministicServerSeed(
         engine: 'firebase-admin',
       };
     } catch {
+      adminFirestoreAvailable = false;
       // Cross-project container ADC fallback: execute idempotent deterministic batch on serverClientDb
       await ensureServerClientAuth();
       const [existingSnap, existingEmbSnap, existingUsersSnap] = await Promise.all([
@@ -722,23 +792,73 @@ async function executeDeterministicServerSeed(
   return seedLockPromise;
 }
 
+function setCampusSessionCookie(res: express.Response, token: string): void {
+  const maxAgeSec = 24 * 60 * 60;
+  res.setHeader(
+    'Set-Cookie',
+    `campus_session=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=None; Secure`
+  );
+}
+
+function clearCampusSessionCookie(res: express.Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    'campus_session=; Path=/; Max-Age=0; HttpOnly; SameSite=None; Secure'
+  );
+}
+
 async function verifyAuthHeader(req: express.Request): Promise<{
   uid: string;
   email: string;
+  displayName: string;
+  role: 'admin' | 'student';
   isAdmin: boolean;
+  verified: boolean;
   verifiedByAdminSdk: boolean;
 }> {
+  // 1. Check HMAC-signed server session token (X-Campus-Session, Authorization: Bearer zxs1..., or campus_session cookie)
+  const signedSession: CampusSessionPayload | null = extractVerifiedSessionFromHeaders({
+    authorization: req.headers.authorization,
+    cookie: req.headers.cookie,
+    'x-campus-session': req.headers['x-campus-session'],
+  });
+  if (signedSession) {
+    const isAdmin =
+      signedSession.role === 'admin' ||
+      signedSession.uid === 'admin_shx614519' ||
+      signedSession.email.toLowerCase() === ADMIN_WHITELIST_EMAIL.toLowerCase();
+    return {
+      uid: signedSession.uid,
+      email: signedSession.email,
+      displayName: signedSession.displayName,
+      role: isAdmin ? 'admin' : 'student',
+      isAdmin,
+      verified: true,
+      verifiedByAdminSdk: false,
+    };
+  }
+
+  // 2. Check Firebase ID token (for Google OAuth login)
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const idToken = authHeader.slice(7).trim();
-    if (idToken && idToken !== 'demo_token') {
+    if (idToken && idToken !== 'demo_token' && !idToken.startsWith('zxs1.')) {
       try {
         const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken);
-        const email = decoded.email || '';
+        const email = (decoded.email || '').trim();
+        const matchedSeed = SEED_USERS.find(
+          (u) => u.email.toLowerCase() === email.toLowerCase()
+        );
+        const isAdmin =
+          email.toLowerCase() === ADMIN_WHITELIST_EMAIL.toLowerCase() ||
+          matchedSeed?.role === 'admin';
         return {
-          uid: decoded.uid,
+          uid: matchedSeed?.uid || decoded.uid,
           email,
-          isAdmin: email.toLowerCase() === ADMIN_WHITELIST_EMAIL.toLowerCase(),
+          displayName: matchedSeed?.displayName || decoded.name || email.split('@')[0] || '校园用户',
+          role: isAdmin ? 'admin' : 'student',
+          isAdmin,
+          verified: true,
           verifiedByAdminSdk: true,
         };
       } catch (err) {
@@ -746,25 +866,150 @@ async function verifyAuthHeader(req: express.Request): Promise<{
       }
     }
   }
-  const demoRole = String(req.headers['x-campus-role'] || 'student');
-  const demoEmail =
-    demoRole === 'admin' ? ADMIN_WHITELIST_EMAIL : 'shx20200120@gmail.com';
+
   return {
-    uid: demoRole === 'admin' ? 'admin_shx614519' : 'student_he',
-    email: demoEmail,
-    isAdmin: demoRole === 'admin',
+    uid: 'guest_unverified',
+    email: '',
+    displayName: '访客',
+    role: 'student',
+    isAdmin: false,
+    verified: false,
     verifiedByAdminSdk: false,
   };
 }
 
+function getAvailableWalletBalanceOnServer(profile: UserProfile): number {
+  return typeof profile.walletBalance === 'number' ? profile.walletBalance : 85;
+}
+
+async function applyServerWalletTransaction(
+  profile: UserProfile,
+  txInput: {
+    title: string;
+    type: 'income' | 'expense';
+    amount: number;
+    itemId?: string;
+    counterpartyName?: string;
+  },
+  nowIso: string
+): Promise<UserProfile> {
+  await ensureServerClientAuth();
+  const cleanAmount = Math.max(1, Math.round(Number(txInput.amount) || 0));
+  const prevBalance = getAvailableWalletBalanceOnServer(profile);
+  if (txInput.type === 'expense' && prevBalance < cleanAmount) {
+    throw new Error(`失主钱包当前可用余额（¥${prevBalance}）不足以支付悬赏金（¥${cleanAmount}），请失主核实余额后再核销`);
+  }
+  const nextBalance =
+    txInput.type === 'income'
+      ? prevBalance + cleanAmount
+      : Math.max(0, prevBalance - cleanAmount);
+
+  const newTx: WalletTransaction = stripUndefined({
+    id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title: txInput.title.trim().slice(0, 140),
+    type: txInput.type,
+    amount: cleanAmount,
+    itemId: txInput.itemId,
+    counterpartyName: (txInput.counterpartyName || '同学').slice(0, 60),
+    createdAt: nowIso,
+  });
+
+  const prevList = Array.isArray(profile.walletTransactions)
+    ? profile.walletTransactions
+    : [];
+  const nextList = [newTx, ...prevList].slice(0, 40);
+
+  const updated: UserProfile = {
+    ...profile,
+    walletBalance: nextBalance,
+    walletTransactions: nextList,
+    updatedAt: nowIso,
+  };
+
+  await updateDoc(doc(serverClientDb, 'users', profile.uid), {
+    walletBalance: nextBalance,
+    walletTransactions: nextList,
+    updatedAt: nowIso,
+  });
+
+  return updated;
+}
+
 async function startServer() {
   const app = express();
+
+  // Lightweight built-in gzip/brotli compression for JSON & text payloads (>1KB), skipping SSE streams
+  app.use((req, res, next) => {
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    if (!acceptEnc || req.path.endsWith('/stream')) {
+      return next();
+    }
+    const supportsBr = /\bbr\b/.test(acceptEnc);
+    const supportsGzip = /\bgzip\b/.test(acceptEnc);
+    if (!supportsBr && !supportsGzip) {
+      return next();
+    }
+
+    const origSend = res.send.bind(res);
+    res.send = ((body?: any) => {
+      const contentType = String(res.getHeader('Content-Type') || '');
+      if (
+        res.headersSent ||
+        res.getHeader('Content-Encoding') ||
+        contentType.includes('text/event-stream') ||
+        body === undefined ||
+        body === null
+      ) {
+        return origSend(body);
+      }
+
+      let rawBuf: Buffer | null = null;
+      if (Buffer.isBuffer(body)) {
+        if (
+          contentType.includes('image/') ||
+          contentType.includes('video/') ||
+          contentType.includes('audio/')
+        ) {
+          return origSend(body);
+        }
+        rawBuf = body;
+      } else if (typeof body === 'string') {
+        if (Buffer.byteLength(body) < 1024) {
+          return origSend(body);
+        }
+        rawBuf = Buffer.from(body, 'utf-8');
+      }
+
+      if (!rawBuf || rawBuf.byteLength < 1024) {
+        return origSend(body);
+      }
+
+      try {
+        res.setHeader('Vary', 'Accept-Encoding');
+        const compressed = supportsBr
+          ? zlib.brotliCompressSync(rawBuf, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+            })
+          : zlib.gzipSync(rawBuf, { level: 6 });
+        res.setHeader('Content-Encoding', supportsBr ? 'br' : 'gzip');
+        res.removeHeader('Content-Length');
+        return origSend(compressed);
+      } catch {
+        return origSend(body);
+      }
+    }) as typeof res.send;
+
+    next();
+  });
+
   app.use(express.json({ limit: '15mb' }));
 
   // Ensure initial 12-item seed is populated on server startup if database is currently empty
-  executeDeterministicServerSeed('if_empty').catch((err) => {
-    console.warn('Initial startup seed check warning:', err);
-  });
+  executeDeterministicServerSeed('if_empty')
+    .then(() => invalidateCampusSnapshotCache())
+    .catch((err) => {
+      console.warn('Initial startup seed check warning:', err);
+    });
 
   // 1. Startup & Model Health Check (P0-1.2)
   app.get('/api/health', (_req, res) => {
@@ -779,37 +1024,170 @@ async function startServer() {
     });
   });
 
+  // Best-effort hydration of registered account credentials from Admin Firestore (active on Cloud Run / IAM projects)
+  let adminCredentialsHydrated = false;
+  async function ensureAdminCredentialsHydrated(): Promise<void> {
+    if (adminCredentialsHydrated) return;
+    if (adminFirestoreAvailable === false) {
+      adminCredentialsHydrated = true;
+      return;
+    }
+    try {
+      const snap = await adminDb.collection('auth_credentials').get();
+      adminFirestoreAvailable = true;
+      for (const d of snap.docs) {
+        const data = d.data() as Partial<RegisteredAccountRecord>;
+        if (data && data.uid && data.saltHex && data.hashHex && data.user) {
+          hydrateRegisteredAccount(data as RegisteredAccountRecord);
+        }
+      }
+      adminCredentialsHydrated = true;
+    } catch {
+      adminFirestoreAvailable = false;
+      adminCredentialsHydrated = true;
+    }
+  }
+
   // Helper: fetch latest persisted user profile from Firestore without mutating wallets/state
   async function resolveLivePresetUser(seedUser: UserProfile): Promise<UserProfile> {
-    try {
-      const adminSnap = await adminDb.collection('users').doc(seedUser.uid).get();
-      if (adminSnap.exists) {
-        return {
-          ...seedUser,
-          ...(adminSnap.data() as Partial<UserProfile>),
-          isDemoRole: true,
-        };
-      }
-    } catch {
+    const defaultIsDemo = seedUser.isDemoRole !== false;
+    if (adminFirestoreAvailable !== false) {
       try {
-        await ensureServerClientAuth();
-        const clientSnap = await getDoc(doc(serverClientDb, 'users', seedUser.uid));
-        if (clientSnap.exists()) {
+        const adminSnap = await adminDb.collection('users').doc(seedUser.uid).get();
+        adminFirestoreAvailable = true;
+        if (adminSnap.exists) {
           return {
             ...seedUser,
-            ...(clientSnap.data() as Partial<UserProfile>),
-            isDemoRole: true,
+            ...(adminSnap.data() as Partial<UserProfile>),
+            isDemoRole: defaultIsDemo,
           };
         }
       } catch {
-        // Fallback to seedUser if Firestore lookup is transiently unavailable
+        adminFirestoreAvailable = false;
       }
     }
-    return { ...seedUser, isDemoRole: true };
+    try {
+      await ensureServerClientAuth();
+      const clientSnap = await getDoc(doc(serverClientDb, 'users', seedUser.uid));
+      if (clientSnap.exists()) {
+        return {
+          ...seedUser,
+          ...(clientSnap.data() as Partial<UserProfile>),
+          isDemoRole: defaultIsDemo,
+        };
+      }
+    } catch {
+      // Fallback to seedUser if Firestore lookup is transiently unavailable
+    }
+    return { ...seedUser, isDemoRole: defaultIsDemo };
   }
+
+  // Sliding-window rate limit for account registration (max 20 attempts per 10 min per IP)
+  const registerWindowByIp = new Map<string, number[]>();
+
+  // 1a. Campus Student Registration (server-side validation + salted scrypt + Firestore persistence)
+  app.post('/api/auth/register', async (req, res) => {
+    const nowMs = Date.now();
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim();
+    const recent = (registerWindowByIp.get(clientIp) || []).filter(
+      (ts) => nowMs - ts < 10 * 60 * 1000
+    );
+    if (recent.length >= 20) {
+      return res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: '注册请求过于频繁，请稍后再试',
+      });
+    }
+    recent.push(nowMs);
+    registerWindowByIp.set(clientIp, recent);
+
+    await ensureAdminCredentialsHydrated();
+
+    // Load live Firestore users so uniqueness checks cover every persisted profile
+    let liveFirestoreUsers: UserProfile[] = [];
+    if (adminFirestoreAvailable !== false) {
+      try {
+        const adminSnap = await adminDb.collection('users').get();
+        adminFirestoreAvailable = true;
+        liveFirestoreUsers = adminSnap.docs.map(
+          (d) => ({ uid: d.id, ...(d.data() as object) }) as UserProfile
+        );
+      } catch {
+        adminFirestoreAvailable = false;
+      }
+    }
+    if (liveFirestoreUsers.length === 0 && adminFirestoreAvailable === false) {
+      try {
+        await ensureServerClientAuth();
+        const clientSnap = await getDocs(collection(serverClientDb, 'users'));
+        liveFirestoreUsers = clientSnap.docs.map(
+          (d) => ({ uid: d.id, ...(d.data() as object) }) as UserProfile
+        );
+      } catch {
+        liveFirestoreUsers = [];
+      }
+    }
+
+    const result = registerCampusAccount(req.body || {}, liveFirestoreUsers);
+    if (!result.ok) {
+      return res.status(result.status).json({
+        ok: false,
+        code: result.code,
+        error: result.error,
+      });
+    }
+
+    const userPayload = stripUndefined(result.user);
+
+    // Persist public user profile to Firestore users/{uid}
+    let wroteViaAdmin = false;
+    if (adminFirestoreAvailable !== false) {
+      try {
+        await adminDb.collection('users').doc(result.user.uid).set(userPayload, { merge: true });
+        adminFirestoreAvailable = true;
+        wroteViaAdmin = true;
+      } catch {
+        adminFirestoreAvailable = false;
+      }
+    }
+    if (!wroteViaAdmin) {
+      try {
+        await ensureServerClientAuth();
+        await setDoc(doc(serverClientDb, 'users', result.user.uid), userPayload, { merge: true });
+      } catch (persistErr) {
+        console.warn('[Auth Register] Firestore user profile write warning:', persistErr);
+      }
+    }
+
+    // Best-effort persist salted credential hash to server-only auth_credentials collection when Admin IAM is enabled
+    if (adminFirestoreAvailable) {
+      try {
+        await adminDb
+          .collection('auth_credentials')
+          .doc(result.credentialRecord.uid)
+          .set(stripUndefined(result.credentialRecord), { merge: true });
+      } catch {
+        // Starter Tier preview uses local salted hash store + memory cache
+      }
+    }
+
+    invalidateCampusSnapshotCache();
+    const sessionToken = issueCampusSessionToken(result.user);
+    setCampusSessionCookie(res, sessionToken);
+    return res.status(201).json({
+      ok: true,
+      user: result.user,
+      sessionToken,
+    });
+  });
 
   // 1b. Round 16: Real Server-Side Account + Password Login (salted scrypt + 5-failure/60s lockout)
   app.post('/api/auth/password-login', async (req, res) => {
+    await ensureAdminCredentialsHydrated();
     const { account = '', password = '' } = req.body || {};
     const result = verifyPasswordLogin(String(account), typeof password === 'string' ? password : '');
     if (!result.ok) {
@@ -822,9 +1200,12 @@ async function startServer() {
       });
     }
     const liveProfile = await resolveLivePresetUser(result.user);
+    const sessionToken = issueCampusSessionToken(liveProfile);
+    setCampusSessionCookie(res, sessionToken);
     return res.json({
       ok: true,
       user: liveProfile,
+      sessionToken,
     });
   });
 
@@ -840,6 +1221,7 @@ async function startServer() {
 
   // 1c. Round 16: Request 6-Digit Email Verification Code (real SMTP via nodemailer; honest unconfigured error when secrets absent)
   app.post('/api/auth/email-code', async (req, res) => {
+    await ensureAdminCredentialsHydrated();
     const { email = '' } = req.body || {};
     const result = await sendEmailVerificationCode(String(email));
     if (!result.ok) {
@@ -860,6 +1242,7 @@ async function startServer() {
 
   // 1d. Round 16: Verify Email + 6-Digit Code & Login
   app.post('/api/auth/email-login', async (req, res) => {
+    await ensureAdminCredentialsHydrated();
     const { email = '', code = '' } = req.body || {};
     const result = verifyEmailCodeLogin(String(email), String(code));
     if (!result.ok) {
@@ -871,9 +1254,12 @@ async function startServer() {
       });
     }
     const liveProfile = await resolveLivePresetUser(result.user);
+    const sessionToken = issueCampusSessionToken(liveProfile);
+    setCampusSessionCookie(res, sessionToken);
     return res.json({
       ok: true,
       user: liveProfile,
+      sessionToken,
     });
   });
 
@@ -888,6 +1274,7 @@ async function startServer() {
   });
 
   app.post('/api/auth/sms-code', async (req, res) => {
+    await ensureAdminCredentialsHydrated();
     const { phone = '' } = req.body || {};
     const result = await sendSmsVerificationCode(String(phone));
     if (!result.ok) {
@@ -907,6 +1294,7 @@ async function startServer() {
   });
 
   app.post('/api/auth/sms-login', async (req, res) => {
+    await ensureAdminCredentialsHydrated();
     const { phone = '', code = '' } = req.body || {};
     const result = verifySmsCodeLogin(String(phone), String(code));
     if (!result.ok) {
@@ -918,18 +1306,75 @@ async function startServer() {
       });
     }
     const liveProfile = await resolveLivePresetUser(result.user);
+    const sessionToken = issueCampusSessionToken(liveProfile);
+    setCampusSessionCookie(res, sessionToken);
     return res.json({
       ok: true,
       user: liveProfile,
+      sessionToken,
     });
   });
 
-  // 2. Step 2: Idempotent Server-Side 12-Item Deterministic Seed & Reset Endpoint
+  // 1f. Exchange verified Firebase Google ID Token (or inspect active session) for a signed campus session token
+  app.post('/api/auth/session', async (req, res) => {
+    const authContext = await verifyAuthHeader(req);
+    if (!authContext.verified) {
+      return res.status(401).json({
+        ok: false,
+        code: 'UNAUTHENTICATED',
+        error: '未检测到有效登录凭证，请重新登录',
+      });
+    }
+    const sessionToken = issueCampusSessionToken({
+      uid: authContext.uid,
+      email: authContext.email,
+      role: authContext.role,
+      displayName: authContext.displayName,
+    });
+    setCampusSessionCookie(res, sessionToken);
+    return res.json({
+      ok: true,
+      sessionToken,
+      session: {
+        uid: authContext.uid,
+        email: authContext.email,
+        role: authContext.role,
+        displayName: authContext.displayName,
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    clearCampusSessionCookie(res);
+    return res.json({ ok: true });
+  });
+
+  // 2. Step 2: Idempotent Server-Side Deterministic Seed & Protected Admin Reset Endpoint
   app.post('/api/seed', async (req, res) => {
     try {
-      const mode = req.body?.mode === 'if_empty' ? 'if_empty' : 'reset';
-      const actor = req.body?.actor as UserProfile | undefined;
-      const result = await executeDeterministicServerSeed(mode, actor);
+      const requestedMode = req.body?.mode === 'reset' ? 'reset' : 'if_empty';
+      const authContext = await verifyAuthHeader(req);
+      if (requestedMode === 'reset') {
+        if (!authContext.verified || !authContext.isAdmin) {
+          return res.status(403).json({
+            ok: false,
+            code: 'FORBIDDEN_RESET',
+            error: '权限不足：仅已登录的服务中心管理员可执行数据重置',
+          });
+        }
+      }
+      const actor: UserProfile | undefined =
+        requestedMode === 'reset'
+          ? {
+              ...(SEED_USERS[0] as UserProfile),
+              uid: authContext.uid,
+              email: authContext.email || ADMIN_WHITELIST_EMAIL,
+              displayName: authContext.displayName || '苏老师',
+              role: 'admin',
+            }
+          : undefined;
+      const result = await executeDeterministicServerSeed(requestedMode, actor);
+      invalidateCampusSnapshotCache();
       return res.json({
         ok: true,
         ...result,
@@ -937,6 +1382,306 @@ async function startServer() {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  // 2b. Server-Side Handover Code Verification & Dual-Sided Bounty Wallet Settlement
+  app.post('/api/claims/verify-handover', async (req, res) => {
+    try {
+      const authContext = await verifyAuthHeader(req);
+      if (!authContext.verified) {
+        return res.status(401).json({
+          ok: false,
+          code: 'UNAUTHENTICATED',
+          error: '登录状态已失效，请重新登录后再执行交接核销',
+        });
+      }
+
+      const { claimId = '', inputCode = '' } = req.body || {};
+      const cleanClaimId = String(claimId || '').trim();
+      const cleanInputCode = String(inputCode || '').trim();
+      if (!cleanClaimId || !cleanInputCode) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_PARAMS',
+          error: '缺少认领单 ID 或 6 位交接核验码',
+        });
+      }
+
+      await ensureServerClientAuth();
+      const claimSnap = await getDoc(doc(serverClientDb, 'claims', cleanClaimId));
+      if (!claimSnap.exists()) {
+        return res.status(404).json({
+          ok: false,
+          code: 'CLAIM_NOT_FOUND',
+          error: '未找到对应的认领或归还记录',
+        });
+      }
+      const claim = claimSnap.data() as ClaimRecord;
+      if (claim.status === 'completed') {
+        return res.status(409).json({
+          ok: false,
+          code: 'ALREADY_COMPLETED',
+          error: '该交接单已完成核销，无需重复操作',
+        });
+      }
+      if (claim.status !== 'approved_handover') {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_CLAIM_STATUS',
+          error: '该申请尚未确认进入待交接状态，无法核销交接码',
+        });
+      }
+
+      const itemSnap = await getDoc(doc(serverClientDb, 'items', claim.itemId));
+      const targetItem = itemSnap.exists() ? (itemSnap.data() as LostFoundItem) : undefined;
+      const { claimType, loserUid, finderUid } = resolveClaimRoleActors(claim, targetItem);
+
+      const canVerify =
+        authContext.isAdmin ||
+        Boolean(finderUid && authContext.uid === finderUid && authContext.uid !== loserUid);
+      if (!canVerify) {
+        return res.status(403).json({
+          ok: false,
+          code: 'FORBIDDEN_VERIFIER',
+          error: '权限不足：仅实物持有人（拾主）或服务中心管理员可输入交接码完成核销',
+        });
+      }
+
+      if (!timingSafeStringEqual(cleanInputCode, String(claim.handoverCode || '').trim())) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_HANDOVER_CODE',
+          error: '输入的 6 位交接核验码不正确，请与失主当面核对后重试',
+        });
+      }
+
+      const now = new Date().toISOString();
+
+      // 1. Discover paired opposite item & active matches
+      let pairedOppositeItem: LostFoundItem | null = null;
+      let winningMatch: MatchRecord | null = null;
+      const relatedMatchesMap = new Map<string, MatchRecord>();
+
+      if (targetItem) {
+        const primaryMatchField = targetItem.type === 'found' ? 'foundItemId' : 'lostItemId';
+        const primaryMatchSnap = await getDocs(
+          query(collection(serverClientDb, 'matches'), where(primaryMatchField, '==', targetItem.id))
+        );
+        for (const d of primaryMatchSnap.docs) {
+          const m = d.data() as MatchRecord;
+          relatedMatchesMap.set(m.id, m);
+        }
+        if (claim.matchId && !relatedMatchesMap.has(claim.matchId)) {
+          const explicitSnap = await getDoc(doc(serverClientDb, 'matches', claim.matchId));
+          if (explicitSnap.exists()) {
+            const em = explicitSnap.data() as MatchRecord;
+            relatedMatchesMap.set(em.id, em);
+          }
+        }
+
+        const validMatches = Array.from(relatedMatchesMap.values())
+          .filter(
+            (m) =>
+              m.status !== 'excluded' &&
+              m.totalScore >= DEFAULT_MATCHING_CONFIG.decisionThreshold
+          )
+          .sort((a, b) => b.totalScore - a.totalScore);
+
+        const expectedOppositeOwnerUid = targetItem.type === 'found' ? loserUid : finderUid;
+        for (const candMatch of validMatches) {
+          const oppId =
+            targetItem.type === 'found' ? candMatch.lostItemId : candMatch.foundItemId;
+          const oppSnap = await getDoc(doc(serverClientDb, 'items', oppId));
+          if (!oppSnap.exists()) continue;
+          const oppData = oppSnap.data() as LostFoundItem;
+          if (oppData.ownerUid === expectedOppositeOwnerUid) {
+            pairedOppositeItem = oppData;
+            winningMatch = candMatch;
+            break;
+          }
+        }
+
+        if (pairedOppositeItem) {
+          const secondaryMatchField =
+            pairedOppositeItem.type === 'found' ? 'foundItemId' : 'lostItemId';
+          const secondarySnap = await getDocs(
+            query(
+              collection(serverClientDb, 'matches'),
+              where(secondaryMatchField, '==', pairedOppositeItem.id)
+            )
+          );
+          for (const d of secondarySnap.docs) {
+            const m = d.data() as MatchRecord;
+            relatedMatchesMap.set(m.id, m);
+          }
+        }
+      }
+
+      // 2. Closed-Loop Dual-Sided Bounty Settlement on Server
+      const lostItemForBounty =
+        targetItem?.type === 'lost' ? targetItem : pairedOppositeItem;
+      const realRewardAmount = lostItemForBounty
+        ? Math.max(0, Math.round(Number(lostItemForBounty.rewardAmount) || 0))
+        : 0;
+
+      if (
+        !claim.bountySettled &&
+        realRewardAmount > 0 &&
+        loserUid &&
+        finderUid &&
+        loserUid !== finderUid
+      ) {
+        const [loserSnap, finderSnap] = await Promise.all([
+          getDoc(doc(serverClientDb, 'users', loserUid)),
+          getDoc(doc(serverClientDb, 'users', finderUid)),
+        ]);
+        const loserProfile = loserSnap.exists() ? (loserSnap.data() as UserProfile) : null;
+        const finderProfile = finderSnap.exists() ? (finderSnap.data() as UserProfile) : null;
+        if (!loserProfile) {
+          return res.status(400).json({
+            ok: false,
+            code: 'LOSER_PROFILE_MISSING',
+            error: '未找到失主账户资料，无法完成悬赏金扣款核销',
+          });
+        }
+        const loserAvailable = getAvailableWalletBalanceOnServer(loserProfile);
+        if (loserAvailable < realRewardAmount) {
+          return res.status(400).json({
+            ok: false,
+            code: 'INSUFFICIENT_BOUNTY_BALANCE',
+            error: `失主钱包当前可用余额（¥${loserAvailable}）不足以支付悬赏金（¥${realRewardAmount}），请失主核实余额后再核销`,
+          });
+        }
+
+        const loserCleanName = loserProfile.displayName.replace(/\s*\(.*?\)/g, '') || '失主同学';
+        const finderCleanName =
+          finderProfile?.displayName.replace(/\s*\(.*?\)/g, '') || '拾主同学';
+
+        await applyServerWalletTransaction(
+          loserProfile,
+          {
+            title: `归还核销《${lostItemForBounty!.title}》支付悬赏赏金`,
+            type: 'expense',
+            amount: realRewardAmount,
+            itemId: lostItemForBounty!.id,
+            counterpartyName: finderCleanName,
+          },
+          now
+        );
+
+        if (finderProfile) {
+          await applyServerWalletTransaction(
+            finderProfile,
+            {
+              title: `完成《${(targetItem || lostItemForBounty)!.title}》当面归还领取悬赏赏金`,
+              type: 'income',
+              amount: realRewardAmount,
+              itemId: (targetItem || lostItemForBounty)!.id,
+              counterpartyName: loserCleanName,
+            },
+            now
+          );
+        }
+      }
+
+      // 3. Atomic batch update for completed claim, returned item(s), match status cleanup, and competing claims
+      const batch = writeBatch(serverClientDb);
+      const updatedClaim: ClaimRecord = {
+        ...claim,
+        claimType,
+        loserUid,
+        finderUid,
+        status: 'completed',
+        bountySettled: true,
+        updatedAt: now,
+      };
+      batch.set(doc(serverClientDb, 'claims', claim.id), stripUndefined(updatedClaim));
+
+      if (targetItem) {
+        batch.update(doc(serverClientDb, 'items', targetItem.id), {
+          status: 'returned',
+          updatedAt: now,
+        });
+      }
+      if (
+        pairedOppositeItem &&
+        pairedOppositeItem.id !== targetItem?.id &&
+        pairedOppositeItem.status !== 'delisted' &&
+        pairedOppositeItem.status !== 'returned'
+      ) {
+        batch.update(doc(serverClientDb, 'items', pairedOppositeItem.id), {
+          status: 'returned',
+          updatedAt: now,
+        });
+      }
+
+      for (const m of relatedMatchesMap.values()) {
+        if (winningMatch && m.id === winningMatch.id) {
+          batch.set(
+            doc(serverClientDb, 'matches', m.id),
+            stripUndefined({
+              ...m,
+              status: 'confirmed',
+              updatedAt: now,
+            })
+          );
+        } else if (m.status === 'candidate') {
+          batch.delete(doc(serverClientDb, 'matches', m.id));
+        }
+      }
+
+      const affectedItemIds = Array.from(
+        new Set([claim.itemId, pairedOppositeItem?.id].filter(Boolean) as string[])
+      );
+      for (const affId of affectedItemIds) {
+        const claimListSnap = await getDocs(
+          query(collection(serverClientDb, 'claims'), where('itemId', '==', affId))
+        );
+        for (const cd of claimListSnap.docs) {
+          const cData = cd.data() as ClaimRecord;
+          if (
+            cData.id !== claim.id &&
+            (cData.status === 'pending_review' || cData.status === 'approved_handover')
+          ) {
+            batch.set(
+              doc(serverClientDb, 'claims', cData.id),
+              stripUndefined({
+                ...cData,
+                status: 'rejected',
+                reviewedBy: '系统管理员',
+                reviewNote: '该物品已完成当面核验归还，其余申请自动关闭。',
+                updatedAt: now,
+              })
+            );
+          }
+        }
+      }
+
+      const auditId = `audit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const auditEntry: AuditLog = {
+        id: auditId,
+        actorUid: authContext.uid,
+        actorName: authContext.displayName,
+        actorRole: authContext.role,
+        action: 'HANDOVER_COMPLETE',
+        targetId: claim.id,
+        detail: `服务端核验 6 位交接码通过，完成物品 [${claim.itemTitle || claim.itemId}] 当面归还核销${pairedOppositeItem ? `，同步完结关联配对帖 [${pairedOppositeItem.title}]` : ''}${realRewardAmount > 0 ? `，悬赏金 ¥${realRewardAmount} 已在服务端双边闭环结算` : ''}。`.slice(0, 950),
+        createdAt: now,
+      };
+      batch.set(doc(serverClientDb, 'audit_logs', auditId), stripUndefined(auditEntry));
+
+      await batch.commit();
+      invalidateCampusSnapshotCache();
+
+      return res.json({
+        ok: true,
+        claim: updatedClaim,
+        bountySettledAmount: realRewardAmount,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return res.status(400).json({ ok: false, error: message });
     }
   });
 
@@ -1037,6 +1782,7 @@ async function startServer() {
     let fallbackReason: string | undefined;
     let resolvedImageBuffer: Buffer | null = null;
     let hasVisualInput = false;
+    let contentCacheKey = '';
 
     try {
       const parts: any[] = [];
@@ -1047,12 +1793,36 @@ async function startServer() {
         const resolved = await resolveImageBytes({ base64Image, mimeType, imageUrl });
         resolvedImageBuffer = Buffer.from(resolved.base64Data, 'base64');
         hasVisualInput = true;
+        const imgDigest = nodeCrypto
+          .createHash('sha256')
+          .update(resolvedImageBuffer)
+          .digest('hex')
+          .slice(0, 32);
+        contentCacheKey = `img_${imgDigest}_${String(title || '').trim().slice(0, 32)}_${String(description || '').trim().slice(0, 48)}`;
         parts.push({
           inlineData: {
             mimeType: resolved.mimeType,
             data: resolved.base64Data,
           },
         });
+      } else {
+        contentCacheKey = `txt_${String(title || '').trim().slice(0, 48)}_${String(description || '').trim().slice(0, 96)}`;
+      }
+
+      if (contentCacheKey && visionCacheByContentKey.has(contentCacheKey)) {
+        const cachedVision = visionCacheByContentKey.get(contentCacheKey)!;
+        const replayPayload = {
+          ...cachedVision,
+          taskId,
+          itemId,
+          latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+          verifiedByAdminSdk: authContext.verifiedByAdminSdk,
+          idempotentReplay: true,
+        };
+        if (scopedIdemKey) {
+          setBoundedMap(taskResultByIdempotencyKey, scopedIdemKey, replayPayload, 300);
+        }
+        return res.json(replayPayload);
       }
 
       if (!process.env.GEMINI_API_KEY) {
@@ -1276,7 +2046,10 @@ async function startServer() {
     };
 
     if (scopedIdemKey) {
-      taskResultByIdempotencyKey.set(scopedIdemKey, payload);
+      setBoundedMap(taskResultByIdempotencyKey, scopedIdemKey, payload, 300);
+    }
+    if (contentCacheKey && !isFallback) {
+      setBoundedMap(visionCacheByContentKey, contentCacheKey, payload, 300);
     }
 
     return res.json(payload);
@@ -1338,6 +2111,15 @@ async function startServer() {
       return res.status(400).json({ error: '缺少失物或拾物对比数据' });
     }
 
+    const explainKey = `${lostItem.id || ''}_${foundItem.id || ''}_${matchRecord?.totalScore ?? ''}_${lostItem.updatedAt || ''}_${foundItem.updatedAt || ''}`;
+    if (matchExplainCache.has(explainKey)) {
+      return res.json({
+        modelUsed: GEMINI_MODEL,
+        reasoning: matchExplainCache.get(explainKey),
+        cached: true,
+      });
+    }
+
     try {
       if (!process.env.GEMINI_API_KEY) {
         return res.json({
@@ -1360,9 +2142,14 @@ async function startServer() {
         },
       });
 
+      const reasoningText = (response.text || '').trim();
+      if (reasoningText) {
+        setBoundedMap(matchExplainCache, explainKey, reasoningText, 300);
+      }
+
       return res.json({
         modelUsed: GEMINI_MODEL,
-        reasoning: (response.text || '').trim(),
+        reasoning: reasoningText,
       });
     } catch {
       return res.json({
@@ -1481,11 +2268,80 @@ async function startServer() {
     }
   });
 
+  app.post('/api/agent/chat/stream', async (req, res) => {
+    const body = req.body || {};
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (messages.length === 0 || messages.length > 20) {
+      return res.status(400).json({ error: 'messages 参数无效（需包含 1 至 20 条对话消息）' });
+    }
+    const currentUser =
+      body.currentUser && typeof body.currentUser === 'object' ? body.currentUser : {};
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const writeSse = (event: string, payload: unknown) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      writeSse('status', { text: '正在理解你的需求...', status: '正在理解你的需求...' });
+      const snapshot = await loadLiveCampusSnapshot();
+      const result = await runCampusAgentChat({
+        ai,
+        messages,
+        currentUser,
+        snapshot,
+        callbacks: {
+          onStatus: (statusText) => writeSse('status', { text: statusText, status: statusText }),
+          onMeta: (meta) =>
+            writeSse('meta', {
+              ragSources: meta.ragSources,
+              recommendedItems: meta.recommendedItems,
+              publishDraft: meta.publishDraft,
+            }),
+          onDelta: (deltaText) => writeSse('delta', { text: deltaText }),
+        },
+      });
+      writeSse('done', {
+        reply: result.reply,
+        ragSources: result.ragSources,
+        recommendedItems: result.recommendedItems,
+        publishDraft: result.publishDraft,
+        latencyMs: result.latencyMs,
+      });
+    } catch (err: unknown) {
+      const errMsg =
+        err instanceof AgentServiceError
+          ? err.message
+          : err instanceof Error
+          ? `AI 助手服务异常: ${err.message}`
+          : 'AI 助手服务异常，请稍后重试';
+      writeSse('error', { error: errMsg });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
   // Serve public directory (including /images/item_*.jpg) in both dev and deployed Cloud Run production builds
   const publicPath = path.join(__dirname, 'public');
+  const staticImageOpts = { maxAge: '7d', immutable: false };
+  app.use('/images', express.static(path.join(publicPath, 'images'), staticImageOpts));
+  app.use('/src/assets/images', express.static(path.join(publicPath, 'images'), staticImageOpts));
   app.use(express.static(publicPath));
-  app.use('/images', express.static(path.join(publicPath, 'images')));
-  app.use('/src/assets/images', express.static(path.join(publicPath, 'images')));
 
   const httpServer = http.createServer(app);
 

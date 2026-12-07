@@ -3,7 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Search,
   Plus,
@@ -27,6 +36,7 @@ import {
   Building2,
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
+import { collection, onSnapshot } from 'firebase/firestore';
 import {
   CAMPUS_CATEGORIES,
   CAMPUS_LOCATION_AREAS,
@@ -44,20 +54,23 @@ import {
   UserProfile,
 } from './types/models';
 import { SEED_USERS } from './data/seedData';
-import { auth, ensureAnonymousOrActiveSession, signOutFirebase } from './lib/firebase';
+import {
+  auth,
+  db,
+  ensureAnonymousOrActiveSession,
+  setCampusSessionToken,
+  signOutFirebase,
+} from './lib/firebase';
 import {
   createClaimRequest,
-  fetchAllDataBundle,
+  ensureClientEmbeddingsLoaded,
   recordUserBrowsingHistory,
   resetToDeterministic12DemoData,
   updateUserDarkModePreference,
 } from './services/firestoreService';
 import { ResilientItemImage } from './components/QrCodeSvg';
 import { AuthModal } from './components/AuthModal';
-import { MessagesCenterView } from './components/MessagesCenterView';
-import { SmartMatchWizardView } from './components/SmartMatchWizardView';
-import { ProfileCenterView } from './components/ProfileCenterView';
-import { AiAgentDrawer, type AgentPublishDraft } from './components/AiAgentDrawer';
+import type { AgentPublishDraft } from './components/AiAgentDrawer';
 import {
   ActiveThreadTarget,
   cleanDisplayName,
@@ -65,6 +78,54 @@ import {
   PublicUserProfileModal,
   resolveUserProfile,
 } from './components/PublicUserProfileModal';
+
+const MessagesCenterView = lazy(() =>
+  import('./components/MessagesCenterView').then((m) => ({ default: m.MessagesCenterView }))
+);
+const SmartMatchWizardView = lazy(() =>
+  import('./components/SmartMatchWizardView').then((m) => ({ default: m.SmartMatchWizardView }))
+);
+const ProfileCenterView = lazy(() =>
+  import('./components/ProfileCenterView').then((m) => ({ default: m.ProfileCenterView }))
+);
+const AiAgentDrawer = lazy(() =>
+  import('./components/AiAgentDrawer').then((m) => ({ default: m.AiAgentDrawer }))
+);
+
+const FAST_FEED_CACHE_KEY = 'zhixun_fast_feed_v1';
+
+function readFastFeedCache(): LostFoundItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(FAST_FEED_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as LostFoundItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeFastFeedCache(items: LostFoundItem[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const compact = items
+      .filter((it) => it.status !== 'delisted')
+      .slice(0, 36)
+      .map((it) => ({
+        ...it,
+        imageUrl:
+          typeof it.imageUrl === 'string' &&
+          it.imageUrl.startsWith('data:') &&
+          it.imageUrl.length > 8192
+            ? ''
+            : it.imageUrl,
+      }));
+    window.localStorage.setItem(FAST_FEED_CACHE_KEY, JSON.stringify(compact));
+  } catch {
+    // Ignore storage quota errors; Firestore IndexedDB cache remains authoritative
+  }
+}
 
 type BottomTab = 'home' | 'messages' | 'match' | 'profile';
 
@@ -130,18 +191,25 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const isAuthenticated = currentUser !== null;
 
-  // Firestore state
+  // Firestore state — Frame-0 instant paint from local read-through cache, reconciled immediately by Firestore IndexedDB & live onSnapshot
   const [users, setUsers] = useState<UserProfile[]>(SEED_USERS);
   const usersRef = useRef<UserProfile[]>(SEED_USERS);
   useEffect(() => {
     usersRef.current = users;
   }, [users]);
-  const [items, setItems] = useState<LostFoundItem[]>([]);
+  const initialCachedFeedRef = useRef<LostFoundItem[] | null>(null);
+  if (initialCachedFeedRef.current === null) {
+    initialCachedFeedRef.current = readFastFeedCache();
+  }
+  const [items, setItems] = useState<LostFoundItem[]>(() => initialCachedFeedRef.current || []);
   const [embeddings, setEmbeddings] = useState<ImageEmbedding[]>([]);
   const [matches, setMatches] = useState<MatchRecord[]>([]);
   const [claims, setClaims] = useState<ClaimRecord[]>([]);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
-  const [loadingData, setLoadingData] = useState<boolean>(true);
+  const [loadingData, setLoadingData] = useState<boolean>(
+    () => (initialCachedFeedRef.current?.length ?? 0) === 0
+  );
+  const seedCheckedRef = useRef<boolean>(false);
 
   // Modals & Cross-Tab Routing State (Show account-picker login sheet first on app launch)
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(true);
@@ -162,6 +230,7 @@ export default function App() {
   // Home Top Navigation (失物 | 拾物 | 全部) & Aligned 5-Dropdown Filter State
   const [homeChannel, setHomeChannel] = useState<'lost' | 'found' | 'all'>('lost');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [activeDropdown, setActiveDropdown] = useState<FilterDropdownKey>(null);
   const [sortBy, setSortBy] = useState<'latest' | 'bounty' | 'match'>('latest');
   const [onlyBounty, setOnlyBounty] = useState<boolean>(false);
@@ -176,6 +245,22 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDarkMode);
   }, [isDarkMode]);
+
+  // Prefetch secondary lazy view chunks during idle time after initial paint so tab switches take 0ms
+  useEffect(() => {
+    const prefetchViews = () => {
+      void import('./components/MessagesCenterView');
+      void import('./components/SmartMatchWizardView');
+      void import('./components/ProfileCenterView');
+      void import('./components/AiAgentDrawer');
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      const id = (window as any).requestIdleCallback(prefetchViews, { timeout: 1500 });
+      return () => (window as any).cancelIdleCallback?.(id);
+    }
+    const timer = setTimeout(prefetchViews, 900);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Continuous 60/120fps spring physics engine for the liquid-glass dock capsule
   const applySpringDom = useCallback(() => {
@@ -422,6 +507,13 @@ export default function App() {
       setIsDarkMode(nextUser.darkMode);
     }
     setCurrentUser(nextUser);
+    setUsers((prev) => {
+      const idx = prev.findIndex((u) => u.uid === nextUser.uid);
+      if (idx === -1) return [...prev, nextUser];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...nextUser };
+      return next;
+    });
     setIsAuthModalOpen(false);
   }, []);
 
@@ -461,11 +553,30 @@ export default function App() {
 
   useEffect(() => {
     ensureAnonymousOrActiveSession().catch(() => {});
-    const unsub = onAuthStateChanged(auth, (fbUser) => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser && !fbUser.isAnonymous && fbUser.email) {
         setSelectedThread(null);
         setDetailItem(null);
         setViewingUserProfile(null);
+        try {
+          const idToken = await fbUser.getIdToken();
+          if (idToken) {
+            const sessResp = await fetch('/api/auth/session', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              credentials: 'include',
+            });
+            const sessData = await sessResp.json().catch(() => ({}));
+            if (sessResp.ok && typeof sessData.sessionToken === 'string') {
+              setCampusSessionToken(sessData.sessionToken);
+            }
+          }
+        } catch {
+          // Proceed with ID token fallback
+        }
         const canonical = resolveCanonicalAuthProfile(fbUser, usersRef.current, SEED_USERS);
         setCurrentUser(canonical);
         setIsAuthModalOpen(false);
@@ -474,71 +585,142 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  const loadDataFromFirestore = useCallback(async (allowAutoSeed = false) => {
-    setLoadingData(true);
-    try {
-      await ensureAnonymousOrActiveSession();
-      let bundle = await fetchAllDataBundle();
-      const hasMultiAnglePhotos = bundle.items.some(
-        (i) => i.id === 'demo_found_01' && i.imageUrl?.includes('found_angle_')
-      );
-      const hasRound12ScenePhotos =
-        bundle.items.some(
-          (i) => i.id === 'demo_lost_04' && i.imageUrl === '/images/tumbler-lost.jpg'
-        ) &&
-        bundle.items.some((i) => i.id === 'demo_lost_07') &&
-        bundle.items.some((i) => i.id === 'demo_found_08');
-      const hasPlainWhiteAirpods = bundle.items.some(
-        (i) => i.id === 'demo_lost_02' && !i.title.includes('星星') && !i.title.includes('黄')
-      );
-      const hasCleanQrPayloads =
-        bundle.claims.length > 0 &&
-        bundle.claims.every((c) => !c.qrPayload || /^\d{6}$/.test(c.qrPayload));
-      if (
-        allowAutoSeed &&
-        (bundle.items.length === 0 ||
-          !hasMultiAnglePhotos ||
-          !hasRound12ScenePhotos ||
-          !hasPlainWhiteAirpods ||
-          !hasCleanQrPayloads ||
-          bundle.users.length < SEED_USERS.length)
-      ) {
-        await resetToDeterministic12DemoData(
-          SEED_USERS[0],
-          bundle.items.length === 0 ? 'if_empty' : 'reset'
-        );
-        bundle = await fetchAllDataBundle();
-      }
-      if (bundle.users.length > 0) {
-        setUsers(bundle.users);
-      }
-      setItems(bundle.items);
-      setEmbeddings(bundle.embeddings);
-      setMatches(bundle.matches);
-      setClaims(bundle.claims);
-      setMessages(bundle.messages);
-
-      setCurrentUser((prev) => {
-        if (!prev) return null;
-        const matchedProfile = bundle.users.find((u) => u.uid === prev.uid);
-        if (matchedProfile) {
-          if (typeof matchedProfile.darkMode === 'boolean') {
-            setIsDarkMode(matchedProfile.darkMode);
-          }
-          return { ...prev, ...matchedProfile };
-        }
-        return prev;
-      });
-    } catch (err) {
-      console.error('Failed to load Firestore bundle:', err);
-    } finally {
-      setLoadingData(false);
-    }
+  // Non-blanking mutation sync callback (onSnapshot listeners already push live Firestore diffs in real time)
+  const handleDataMutated = useCallback(async () => {
+    ensureClientEmbeddingsLoaded(true)
+      .then((embs) => {
+        if (embs.length > 0) setEmbeddings(embs);
+      })
+      .catch(() => {});
   }, []);
 
+  const handleOptimisticMessage = useCallback((optimisticMsg: MessageRecord) => {
+    setMessages((prev) => [...prev, optimisticMsg]);
+  }, []);
+
+  // Lazily hydrate 3072D embeddings only when entering the Publish/Match wizard or during idle time
   useEffect(() => {
-    loadDataFromFirestore(true);
-  }, [loadDataFromFirestore]);
+    if (activeTab === 'match') {
+      ensureClientEmbeddingsLoaded()
+        .then((embs) => {
+          if (embs.length > 0) setEmbeddings(embs);
+        })
+        .catch(() => {});
+      return;
+    }
+    const timer = setTimeout(() => {
+      ensureClientEmbeddingsLoaded()
+        .then((embs) => {
+          if (embs.length > 0) setEmbeddings(embs);
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [activeTab]);
+
+  // Real-time Firestore subscriptions backed by IndexedDB persistentLocalCache (instant local hydration + live server diffs)
+  useEffect(() => {
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    const fallbackRevealTimer = setTimeout(() => {
+      if (active) setLoadingData(false);
+    }, 1800);
+
+    ensureAnonymousOrActiveSession()
+      .then(() => {
+        if (!active) return;
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'items'),
+            (snap) => {
+              const nextItems = snap.docs
+                .map((d) => d.data() as LostFoundItem)
+                .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+              if (nextItems.length > 0 || !snap.metadata.fromCache) {
+                setItems(nextItems);
+                setLoadingData(false);
+              }
+              if (nextItems.length > 0) {
+                setTimeout(() => writeFastFeedCache(nextItems), 0);
+              }
+
+              if (!snap.metadata.fromCache && snap.empty && !seedCheckedRef.current) {
+                seedCheckedRef.current = true;
+                void resetToDeterministic12DemoData(SEED_USERS[0], 'if_empty').catch(() => {});
+              }
+            },
+            () => {
+              setLoadingData(false);
+            }
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'matches'),
+            (snap) => {
+              const nextMatches = snap.docs
+                .map((d) => d.data() as MatchRecord)
+                .sort((a, b) => b.totalScore - a.totalScore);
+              setMatches(nextMatches);
+            },
+            () => {}
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'claims'),
+            (snap) => {
+              const nextClaims = snap.docs
+                .map((d) => d.data() as ClaimRecord)
+                .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+              setClaims(nextClaims);
+            },
+            () => {}
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'messages'),
+            (snap) => {
+              const nextMessages = snap.docs
+                .map((d) => d.data() as MessageRecord)
+                .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+              setMessages(nextMessages);
+            },
+            () => {}
+          )
+        );
+        unsubs.push(
+          onSnapshot(
+            collection(db, 'users'),
+            (snap) => {
+              if (snap.empty) return;
+              const nextUsers = snap.docs.map((d) => d.data() as UserProfile);
+              setUsers(nextUsers);
+              setCurrentUser((prev) => {
+                if (!prev) return null;
+                const matched = nextUsers.find((u) => u.uid === prev.uid);
+                if (matched && typeof matched.darkMode === 'boolean') {
+                  setIsDarkMode(matched.darkMode);
+                }
+                return matched ? { ...prev, ...matched } : prev;
+              });
+            },
+            () => {}
+          )
+        );
+      })
+      .catch(() => {
+        setLoadingData(false);
+      });
+
+    return () => {
+      active = false;
+      clearTimeout(fallbackRevealTimer);
+      unsubs.forEach((fn) => fn());
+    };
+  }, []);
 
   const activeItems = useMemo(
     () => items.filter((item) => item.status !== 'delisted'),
@@ -705,8 +887,8 @@ export default function App() {
         if (!Number.isNaN(tItem) && tMax !== null && tItem > tMax) return false;
       }
 
-      if (searchQuery.trim()) {
-        const q = searchQuery.trim().toLowerCase();
+      if (deferredSearchQuery.trim()) {
+        const q = deferredSearchQuery.trim().toLowerCase();
         const hay = `${item.title} ${item.description} ${item.campusCategory} ${item.location} ${item.locationArea || ''} ${item.locationDetail || ''} ${item.color || ''} ${item.brand || ''} ${(item.keywords || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -734,7 +916,7 @@ export default function App() {
     timePreset,
     timeStart,
     timeEnd,
-    searchQuery,
+    deferredSearchQuery,
     sortBy,
     bestMatchByItemId,
   ]);
@@ -751,14 +933,25 @@ export default function App() {
     setSubmittingClaim(true);
     setClaimSuccessMsg(null);
     setClaimErrorMsg(null);
+
+    const targetDetailItem = detailItem;
+    const answerSnap = claimAnswerInput.trim();
+    const noteSnap = claimMeetingNote.trim() || undefined;
+
+    // Optimistic UI feedback before Firestore round-trip finishes
+    setItems((prev) =>
+      prev.map((it) => (it.id === targetDetailItem.id ? { ...it, status: 'claiming' } : it))
+    );
+    setDetailItem((prev) => (prev && prev.id === targetDetailItem.id ? { ...prev, status: 'claiming' } : prev));
+
     try {
-      const topMatch = bestMatchByItemId.get(detailItem.id);
+      const topMatch = bestMatchByItemId.get(targetDetailItem.id);
       await createClaimRequest({
-        item: detailItem,
+        item: targetDetailItem,
         matchId: topMatch?.id,
-        verificationAnswer: claimAnswerInput.trim(),
+        verificationAnswer: answerSnap,
         handoverMode: claimHandoverMode,
-        meetingNote: claimMeetingNote.trim() || undefined,
+        meetingNote: noteSnap,
         actor: currentUser,
       });
       setClaimAnswerInput('');
@@ -766,12 +959,19 @@ export default function App() {
       setClaimSuccessMsg(
         claimHandoverMode === 'service_center'
           ? '已提交给对方与服务中心确认，确认后凭 6 位交接码到行政楼 105 室找苏老师领取'
-          : detailItem.type === 'lost'
+          : targetDetailItem.type === 'lost'
           ? '已发送给失主核对（无需管理员审核），可直接点击下方「给发布者发私信」商量当面交付'
           : '已发送给拾主核对（无需管理员审核），可直接点击下方「给发布者发私信」商量当面交付'
       );
-      await loadDataFromFirestore(false);
     } catch (err) {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === targetDetailItem.id ? { ...it, status: targetDetailItem.status } : it
+        )
+      );
+      setDetailItem((prev) =>
+        prev && prev.id === targetDetailItem.id ? { ...prev, status: targetDetailItem.status } : prev
+      );
       setClaimErrorMsg(err instanceof Error ? err.message : '提交认领申请失败，请稍后重试');
     } finally {
       setSubmittingClaim(false);
@@ -1286,7 +1486,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-2.5">
-                  {filteredHomeItems.map((item) => {
+                  {filteredHomeItems.map((item, idx) => {
                     const hasBounty = item.type === 'lost' && (item.rewardAmount || 0) > 0;
                     const cardPoster = resolveUserProfile(item.ownerUid, item.ownerName, users);
                     return (
@@ -1301,6 +1501,7 @@ export default function App() {
                               src={item.imageUrl}
                               alt={item.title}
                               category={item.campusCategory}
+                              priority={idx < 4}
                               className="w-full h-38 object-cover"
                             />
                             <span
@@ -1427,82 +1628,90 @@ export default function App() {
               );
             })()
           ) : activeTab === 'messages' ? (
-            <MessagesCenterView
-              key={currentUser.uid}
-              items={activeItems}
-              matches={activeMatches}
-              messages={messages}
-              users={users}
-              currentUser={currentUser}
-              onUpdateCurrentUser={handleUpdateCurrentUser}
-              selectedThread={effectiveSelectedThread}
-              onSelectThread={setSelectedThread}
-              onOpenItemDetail={handleOpenItemDetail}
-              onOpenUserProfile={setViewingUserProfile}
-              onDataMutated={() => loadDataFromFirestore(false)}
-            />
+            <Suspense fallback={null}>
+              <MessagesCenterView
+                key={currentUser.uid}
+                items={activeItems}
+                matches={activeMatches}
+                messages={messages}
+                users={users}
+                currentUser={currentUser}
+                onUpdateCurrentUser={handleUpdateCurrentUser}
+                selectedThread={effectiveSelectedThread}
+                onSelectThread={setSelectedThread}
+                onOpenItemDetail={handleOpenItemDetail}
+                onOpenUserProfile={setViewingUserProfile}
+                onDataMutated={handleDataMutated}
+                onOptimisticMessage={handleOptimisticMessage}
+              />
+            </Suspense>
           ) : activeTab === 'match' ? (
-            <SmartMatchWizardView
-              items={activeItems}
-              embeddings={embeddings}
-              matches={activeMatches}
-              currentUser={currentUser}
-              onDataMutated={() => loadDataFromFirestore(false)}
-              onOpenChatForItem={(itemId) => {
-                const target = items.find((i) => i.id === itemId);
-                if (target && target.ownerUid && target.ownerUid !== currentUser.uid) {
-                  setSelectedThread({
-                    viewerUid: currentUser.uid,
-                    itemId: target.id,
-                    counterpartyUid: target.ownerUid,
-                  });
-                } else {
-                  setSelectedThread(null);
+            <Suspense fallback={null}>
+              <SmartMatchWizardView
+                items={activeItems}
+                embeddings={embeddings}
+                matches={activeMatches}
+                currentUser={currentUser}
+                onDataMutated={handleDataMutated}
+                onOpenChatForItem={(itemId) => {
+                  const target = items.find((i) => i.id === itemId);
+                  if (target && target.ownerUid && target.ownerUid !== currentUser.uid) {
+                    setSelectedThread({
+                      viewerUid: currentUser.uid,
+                      itemId: target.id,
+                      counterpartyUid: target.ownerUid,
+                    });
+                  } else {
+                    setSelectedThread(null);
+                  }
+                  handleSelectTab('messages');
+                }}
+                onOpenItemDetail={handleOpenItemDetail}
+                onPublishedNewItem={(newItem) => {
+                  setItems((prev) => [newItem, ...prev.filter((i) => i.id !== newItem.id)]);
+                  setHomeChannel(newItem.type);
+                  handleSelectTab('home');
+                }}
+                onClosePublishTab={() =>
+                  handleSelectTab(previousTab === 'match' ? 'home' : previousTab)
                 }
-                handleSelectTab('messages');
-              }}
-              onOpenItemDetail={handleOpenItemDetail}
-              onPublishedNewItem={(newItem) => {
-                setHomeChannel(newItem.type);
-                handleSelectTab('home');
-              }}
-              onClosePublishTab={() =>
-                handleSelectTab(previousTab === 'match' ? 'home' : previousTab)
-              }
-              initialDraft={pendingAgentDraft}
-              onDraftConsumed={() => setPendingAgentDraft(null)}
-            />
+                initialDraft={pendingAgentDraft}
+                onDraftConsumed={() => setPendingAgentDraft(null)}
+              />
+            </Suspense>
           ) : (
-            <ProfileCenterView
-              key={currentUser.uid}
-              currentUser={currentUser}
-              users={users}
-              onUpdateCurrentUser={handleUpdateCurrentUser}
-              onOpenAuthModal={() => setIsAuthModalOpen(true)}
-              onLogout={handleLogout}
-              isDarkMode={isDarkMode}
-              onToggleDarkMode={handleToggleDarkMode}
-              onOpenItemDetail={handleOpenItemDetail}
-              onOpenUserProfile={setViewingUserProfile}
-              allItems={items}
-              activeItems={activeItems}
-              matches={activeMatches}
-              claims={claims}
-              messages={messages}
-              onOpenChatWithPartner={(itemId, partnerUid) => {
-                if (partnerUid && partnerUid !== currentUser.uid) {
-                  setSelectedThread({
-                    viewerUid: currentUser.uid,
-                    itemId,
-                    counterpartyUid: partnerUid,
-                  });
-                } else {
-                  setSelectedThread(null);
-                }
-                handleSelectTab('messages');
-              }}
-              onDataMutated={() => loadDataFromFirestore(false)}
-            />
+            <Suspense fallback={null}>
+              <ProfileCenterView
+                key={currentUser.uid}
+                currentUser={currentUser}
+                users={users}
+                onUpdateCurrentUser={handleUpdateCurrentUser}
+                onOpenAuthModal={() => setIsAuthModalOpen(true)}
+                onLogout={handleLogout}
+                isDarkMode={isDarkMode}
+                onToggleDarkMode={handleToggleDarkMode}
+                onOpenItemDetail={handleOpenItemDetail}
+                onOpenUserProfile={setViewingUserProfile}
+                allItems={items}
+                activeItems={activeItems}
+                matches={activeMatches}
+                claims={claims}
+                messages={messages}
+                onOpenChatWithPartner={(itemId, partnerUid) => {
+                  if (partnerUid && partnerUid !== currentUser.uid) {
+                    setSelectedThread({
+                      viewerUid: currentUser.uid,
+                      itemId,
+                      counterpartyUid: partnerUid,
+                    });
+                  } else {
+                    setSelectedThread(null);
+                  }
+                  handleSelectTab('messages');
+                }}
+                onDataMutated={handleDataMutated}
+              />
+            </Suspense>
           )}
         </main>
 
@@ -2049,16 +2258,20 @@ export default function App() {
       />
 
       {/* AI Hybrid RAG + Tool-Calling Assistant Drawer */}
-      <AiAgentDrawer
-        isOpen={isAiAgentOpen}
-        onClose={() => setIsAiAgentOpen(false)}
-        currentUser={currentUser}
-        onOpenItemDetail={handleOpenItemDetail}
-        onApplyPublishDraft={(draft) => {
-          setPendingAgentDraft(draft);
-          handleSelectTab('match');
-        }}
-      />
+      {isAiAgentOpen && (
+        <Suspense fallback={null}>
+          <AiAgentDrawer
+            isOpen={isAiAgentOpen}
+            onClose={() => setIsAiAgentOpen(false)}
+            currentUser={currentUser}
+            onOpenItemDetail={handleOpenItemDetail}
+            onApplyPublishDraft={(draft) => {
+              setPendingAgentDraft(draft);
+              handleSelectTab('match');
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Account Switcher Modal */}
       <AuthModal

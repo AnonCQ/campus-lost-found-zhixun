@@ -721,13 +721,44 @@ export function getAgentStatusPayload(): Record<string, unknown> {
   };
 }
 
+export interface AgentStreamCallbacks {
+  onStatus?: (statusText: string) => void;
+  onMeta?: (meta: {
+    ragSources: RetrievedKnowledgeHit[];
+    recommendedItems: LostFoundItem[];
+    publishDraft: AgentPublishDraftPayload | null;
+    toolTraces: AgentToolTrace[];
+  }) => void;
+  onDelta?: (deltaText: string) => void;
+}
+
+function describeToolStatus(fnNames: string[]): string {
+  if (fnNames.includes('match_item_description') || fnNames.includes('search_campus_items')) {
+    return '正在检索校内在库失物与拾物线索...';
+  }
+  if (fnNames.includes('retrieve_campus_knowledge')) {
+    return '正在查询校园失物招领服务指南...';
+  }
+  if (fnNames.includes('draft_publish_form')) {
+    return '正在为你整理发布草稿...';
+  }
+  if (fnNames.includes('get_user_status')) {
+    return '正在查询你的发帖与认领进度...';
+  }
+  if (fnNames.includes('get_campus_stats')) {
+    return '正在统计校内近期寻物热点...';
+  }
+  return '正在查询相关信息...';
+}
+
 export async function runCampusAgentChat(params: {
   ai: GoogleGenAI;
   messages: AgentChatMessageInput[];
   currentUser: Partial<UserProfile>;
   snapshot: LiveCampusSnapshot;
+  callbacks?: AgentStreamCallbacks;
 }): Promise<AgentChatResult> {
-  const { ai, messages, currentUser, snapshot } = params;
+  const { ai, messages, currentUser, snapshot, callbacks } = params;
   const t0 = performance.now();
 
   if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'MY_GEMINI_API_KEY') {
@@ -761,113 +792,265 @@ export async function runCampusAgentChat(params: {
   let latestPublishDraft: AgentPublishDraftPayload | null = null;
   let finalReplyText = '';
 
+  const buildCurrentMeta = () => ({
+    ragSources: Array.from(collectedRagSources.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 4),
+    recommendedItems: Array.from(collectedCards.values()).slice(0, 5),
+    publishDraft: latestPublishDraft,
+    toolTraces: [...toolTraces],
+  });
+
   try {
     // Up to 3 tool-calling rounds + 1 final synthesis call
     for (let round = 0; round < 4; round++) {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction: SYSTEM_PROMPT + userContextNote,
-          tools: [{ functionDeclarations: AGENT_FUNCTION_DECLARATIONS }],
-        },
-      });
-
-      const functionCalls = response.functionCalls;
-      if (!functionCalls || functionCalls.length === 0) {
-        finalReplyText = (response.text || '').trim();
-        break;
-      }
-
-      // Preserve the exact model candidate content (including thoughtSignature if present)
-      const modelContent = response.candidates?.[0]?.content;
-      if (modelContent) {
-        contents.push(modelContent);
-      }
-
-      const functionResponseParts: Array<{
-        functionResponse: {
-          id?: string;
-          name: string;
-          response: Record<string, unknown>;
-        };
-      }> = [];
-
-      for (const call of functionCalls) {
-        const fnName = call.name || '';
-        const fnArgs = (call.args || {}) as Record<string, unknown>;
-        const tTool = performance.now();
-
-        let toolResult: Record<string, unknown> = { error: `未知工具: ${fnName}` };
-        let summary = `执行工具 ${fnName}`;
-
-        if (fnName === 'retrieve_campus_knowledge') {
-          const hits = campusRagService.retrieveKnowledge(
-            String(fnArgs.query || ''),
-            Number(fnArgs.top_k || 3)
-          );
-          for (const h of hits) {
-            const prev = collectedRagSources.get(h.id);
-            if (!prev || h.score > prev.score) {
-              collectedRagSources.set(h.id, h);
-            }
-          }
-          toolResult = {
-            query: String(fnArgs.query || ''),
-            hitsCount: hits.length,
-            documents: hits,
-          };
-          summary = `检索校园 RAG 知识库，命中 ${hits.length} 条权威条款`;
-        } else if (fnName === 'search_campus_items') {
-          const res = toolSearchCampusItems(snapshot, fnArgs);
-          toolResult = res.result;
-          summary = res.summary;
-          for (const card of res.cards) collectedCards.set(card.id, card);
-        } else if (fnName === 'match_item_description') {
-          const res = await toolMatchItemDescription(ai, snapshot, fnArgs);
-          toolResult = res.result;
-          summary = res.summary;
-          for (const card of res.cards) collectedCards.set(card.id, card);
-        } else if (fnName === 'draft_publish_form') {
-          const res = toolDraftPublishForm(fnArgs);
-          toolResult = res.result;
-          summary = res.summary;
-          latestPublishDraft = res.draft;
-        } else if (fnName === 'get_user_status') {
-          const res = toolGetUserStatus(snapshot, currentUser);
-          toolResult = res.result;
-          summary = res.summary;
-          for (const card of res.cards) collectedCards.set(card.id, card);
-        } else if (fnName === 'get_campus_stats') {
-          const res = toolGetCampusStats(snapshot);
-          toolResult = res.result;
-          summary = res.summary;
-        }
-
-        toolTraces.push({
-          tool: fnName,
-          summary,
-          latencyMs: Math.max(1, Math.round(performance.now() - tTool)),
-        });
-
-        functionResponseParts.push({
-          functionResponse: {
-            ...(call.id ? { id: call.id } : {}),
-            name: fnName,
-            response: toolResult,
+      if (callbacks) {
+        const stream = await ai.models.generateContentStream({
+          model: GEMINI_MODEL,
+          contents,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction: SYSTEM_PROMPT + userContextNote,
+            tools: [{ functionDeclarations: AGENT_FUNCTION_DECLARATIONS }],
           },
         });
-      }
 
-      contents.push({
-        role: 'user',
-        parts: functionResponseParts,
-      });
+        const roundModelParts: NonNullable<Content['parts']> = [];
+        const roundFunctionCalls: Array<{
+          id?: string;
+          name?: string;
+          args?: Record<string, unknown>;
+        }> = [];
+        let roundText = '';
 
-      // On the final loop iteration, capture any accompanying text if the model already provided it
-      if (round === 3 && !finalReplyText) {
-        finalReplyText = (response.text || '').trim();
+        for await (const chunk of stream) {
+          const candParts = chunk.candidates?.[0]?.content?.parts;
+          if (Array.isArray(candParts) && candParts.length > 0) {
+            for (const part of candParts) {
+              roundModelParts.push(part);
+              if (part.functionCall) {
+                roundFunctionCalls.push({
+                  id: part.functionCall.id,
+                  name: part.functionCall.name,
+                  args: (part.functionCall.args || {}) as Record<string, unknown>,
+                });
+              }
+              if (typeof part.text === 'string' && part.text.length > 0 && !(part as { thought?: boolean }).thought) {
+                roundText += part.text;
+                callbacks.onDelta?.(part.text);
+              }
+            }
+          } else if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+            roundModelParts.push({ text: chunk.text });
+            roundText += chunk.text;
+            callbacks.onDelta?.(chunk.text);
+          }
+        }
+
+        if (roundText) {
+          finalReplyText = finalReplyText ? `${finalReplyText}\n${roundText}` : roundText;
+        }
+
+        if (roundFunctionCalls.length === 0) {
+          finalReplyText = finalReplyText.trim();
+          break;
+        }
+
+        if (roundModelParts.length > 0) {
+          contents.push({
+            role: 'model',
+            parts: roundModelParts,
+          });
+        }
+
+        callbacks.onStatus?.(
+          describeToolStatus(roundFunctionCalls.map((c) => c.name || ''))
+        );
+
+        const executedBatch = await Promise.all(
+          roundFunctionCalls.map(async (call) => {
+            const fnName = call.name || '';
+            const fnArgs = (call.args || {}) as Record<string, unknown>;
+            const tTool = performance.now();
+
+            let toolResult: Record<string, unknown> = { error: `未知工具: ${fnName}` };
+            let summary = `执行工具 ${fnName}`;
+
+            if (fnName === 'retrieve_campus_knowledge') {
+              const hits = campusRagService.retrieveKnowledge(
+                String(fnArgs.query || ''),
+                Number(fnArgs.top_k || 3)
+              );
+              for (const h of hits) {
+                const prev = collectedRagSources.get(h.id);
+                if (!prev || h.score > prev.score) {
+                  collectedRagSources.set(h.id, h);
+                }
+              }
+              toolResult = {
+                query: String(fnArgs.query || ''),
+                hitsCount: hits.length,
+                documents: hits,
+              };
+              summary = `检索校园 RAG 知识库，命中 ${hits.length} 条权威条款`;
+            } else if (fnName === 'search_campus_items') {
+              const res = toolSearchCampusItems(snapshot, fnArgs);
+              toolResult = res.result;
+              summary = res.summary;
+              for (const card of res.cards) collectedCards.set(card.id, card);
+            } else if (fnName === 'match_item_description') {
+              const res = await toolMatchItemDescription(ai, snapshot, fnArgs);
+              toolResult = res.result;
+              summary = res.summary;
+              for (const card of res.cards) collectedCards.set(card.id, card);
+            } else if (fnName === 'draft_publish_form') {
+              const res = toolDraftPublishForm(fnArgs);
+              toolResult = res.result;
+              summary = res.summary;
+              latestPublishDraft = res.draft;
+            } else if (fnName === 'get_user_status') {
+              const res = toolGetUserStatus(snapshot, currentUser);
+              toolResult = res.result;
+              summary = res.summary;
+              for (const card of res.cards) collectedCards.set(card.id, card);
+            } else if (fnName === 'get_campus_stats') {
+              const res = toolGetCampusStats(snapshot);
+              toolResult = res.result;
+              summary = res.summary;
+            }
+
+            return {
+              trace: {
+                tool: fnName,
+                summary,
+                latencyMs: Math.max(1, Math.round(performance.now() - tTool)),
+              },
+              responsePart: {
+                functionResponse: {
+                  ...(call.id ? { id: call.id } : {}),
+                  name: fnName,
+                  response: toolResult,
+                },
+              },
+            };
+          })
+        );
+
+        for (const item of executedBatch) {
+          toolTraces.push(item.trace);
+        }
+
+        // Push structured cards & RAG references immediately before the synthesis round streams
+        callbacks.onMeta?.(buildCurrentMeta());
+        callbacks.onStatus?.('正在生成回复...');
+
+        contents.push({
+          role: 'user',
+          parts: executedBatch.map((x) => x.responsePart),
+        });
+      } else {
+        const response = await ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction: SYSTEM_PROMPT + userContextNote,
+            tools: [{ functionDeclarations: AGENT_FUNCTION_DECLARATIONS }],
+          },
+        });
+
+        const functionCalls = response.functionCalls;
+        if (!functionCalls || functionCalls.length === 0) {
+          finalReplyText = (response.text || '').trim();
+          break;
+        }
+
+        const modelContent = response.candidates?.[0]?.content;
+        if (modelContent) {
+          contents.push(modelContent);
+        }
+
+        const executedBatch = await Promise.all(
+          functionCalls.map(async (call) => {
+            const fnName = call.name || '';
+            const fnArgs = (call.args || {}) as Record<string, unknown>;
+            const tTool = performance.now();
+
+            let toolResult: Record<string, unknown> = { error: `未知工具: ${fnName}` };
+            let summary = `执行工具 ${fnName}`;
+
+            if (fnName === 'retrieve_campus_knowledge') {
+              const hits = campusRagService.retrieveKnowledge(
+                String(fnArgs.query || ''),
+                Number(fnArgs.top_k || 3)
+              );
+              for (const h of hits) {
+                const prev = collectedRagSources.get(h.id);
+                if (!prev || h.score > prev.score) {
+                  collectedRagSources.set(h.id, h);
+                }
+              }
+              toolResult = {
+                query: String(fnArgs.query || ''),
+                hitsCount: hits.length,
+                documents: hits,
+              };
+              summary = `检索校园 RAG 知识库，命中 ${hits.length} 条权威条款`;
+            } else if (fnName === 'search_campus_items') {
+              const res = toolSearchCampusItems(snapshot, fnArgs);
+              toolResult = res.result;
+              summary = res.summary;
+              for (const card of res.cards) collectedCards.set(card.id, card);
+            } else if (fnName === 'match_item_description') {
+              const res = await toolMatchItemDescription(ai, snapshot, fnArgs);
+              toolResult = res.result;
+              summary = res.summary;
+              for (const card of res.cards) collectedCards.set(card.id, card);
+            } else if (fnName === 'draft_publish_form') {
+              const res = toolDraftPublishForm(fnArgs);
+              toolResult = res.result;
+              summary = res.summary;
+              latestPublishDraft = res.draft;
+            } else if (fnName === 'get_user_status') {
+              const res = toolGetUserStatus(snapshot, currentUser);
+              toolResult = res.result;
+              summary = res.summary;
+              for (const card of res.cards) collectedCards.set(card.id, card);
+            } else if (fnName === 'get_campus_stats') {
+              const res = toolGetCampusStats(snapshot);
+              toolResult = res.result;
+              summary = res.summary;
+            }
+
+            return {
+              trace: {
+                tool: fnName,
+                summary,
+                latencyMs: Math.max(1, Math.round(performance.now() - tTool)),
+              },
+              responsePart: {
+                functionResponse: {
+                  ...(call.id ? { id: call.id } : {}),
+                  name: fnName,
+                  response: toolResult,
+                },
+              },
+            };
+          })
+        );
+
+        for (const item of executedBatch) {
+          toolTraces.push(item.trace);
+        }
+
+        contents.push({
+          role: 'user',
+          parts: executedBatch.map((x) => x.responsePart),
+        });
+
+        if (round === 3 && !finalReplyText) {
+          finalReplyText = (response.text || '').trim();
+        }
       }
     }
   } catch (err: unknown) {
@@ -882,16 +1065,20 @@ export async function runCampusAgentChat(params: {
     throw new AgentServiceError(`AI 助手请求失败 (${GEMINI_MODEL}): ${errMsg}`, status);
   }
 
+  const finalMeta = buildCurrentMeta();
+  const fallbackText = '已完成知识库检索与工具查询，请查看下方生成的关联结果。';
+  if (!finalReplyText && callbacks) {
+    callbacks.onDelta?.(fallbackText);
+  }
+
   return {
-    reply: finalReplyText || '已完成知识库检索与工具查询，请查看下方生成的关联结果。',
+    reply: finalReplyText || fallbackText,
     provider: 'google-gemini',
     model: GEMINI_MODEL,
-    toolTraces,
-    ragSources: Array.from(collectedRagSources.values())
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4),
-    recommendedItems: Array.from(collectedCards.values()).slice(0, 5),
-    publishDraft: latestPublishDraft,
+    toolTraces: finalMeta.toolTraces,
+    ragSources: finalMeta.ragSources,
+    recommendedItems: finalMeta.recommendedItems,
+    publishDraft: finalMeta.publishDraft,
     latencyMs: Math.max(1, Math.round(performance.now() - t0)),
   };
 }
